@@ -252,6 +252,7 @@ dialog form { padding: 18px 18px 16px; display: flex; flex-direction: column; ma
 }
 .chip:hover, .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .photo-preview { width: 100%; max-height: 180px; object-fit: cover; border-radius: 12px; display: block; }
+.fuel-calc { font-weight: 600; color: var(--accent); min-height: 1.2em; }
 .station-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; }
 .station-list button {
   text-align: left; border: 1px solid var(--line); background: var(--bg); border-radius: 10px;

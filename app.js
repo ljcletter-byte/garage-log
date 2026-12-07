@@ -1587,6 +1587,26 @@ async function nearbyStations(lat, lng) {
     .filter((r) => r.name) // 지도에 이름이 없는 주유소는 고를 수 없으니 뺍니다
     .sort((a, b) => a.km - b.km);
 }
+// 같은 연료를 쓰는 차(가족 차 포함)로 이 주유소에서 마지막으로 넣은 단가
+function stationPrice(name, exceptId) {
+  const key = normName(name);
+  if (!key) return null;
+  const ft = car()?.fuelType;
+  const fuelOf = new Map(state.vehicles.map((v) => [v.id, v.fuelType]));
+  const hit = state.fuel
+    .filter((x) => x.id !== exceptId && x.pricePerLiter > 0 && normName(x.station) === key && fuelOf.get(x.carId) === ft)
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))[0];
+  return hit ? { price: hit.pricePerLiter, date: hit.date } : null;
+}
+function pastStations() {
+  const seen = new Map();
+  [...state.fuel].sort((a, b) => (a.date < b.date ? 1 : -1)).forEach((x) => {
+    const s = (x.station || '').trim();
+    if (s && !seen.has(normName(s))) seen.set(normName(s), s);
+  });
+  return [...seen.values()].slice(0, 40);
+}
+
 function formFuel(id) {
   const fr = id ? state.fuel.find((x) => x.id === id) : null;
   const fs = fuelStats();
@@ -1601,18 +1621,20 @@ function formFuel(id) {
         <button type="button" class="chip" data-mode="liters">리터로</button>
       </div>
       <div class="grid2">${field('날짜', inputDate('date', fr?.date))}${odoField}</div>
+      <div class="field"><span>주유소 (선택)</span>
+        <div style="display:flex;gap:6px">${inputText('station', fr?.station, 'GS칼텍스 천안점', 'style="flex:1" aria-label="주유소 이름" list="stationOpts" autocomplete="off"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
+        <datalist id="stationOpts">${pastStations().map((s) => `<option value="${esc(s)}"></option>`).join('')}</datalist>
+        <div class="small muted" id="nearMsg"></div>
+        <div class="station-list" id="nearList"></div>
+      </div>
       <div class="grid2">
         <div id="litersWrap">${field('주유량 (L) *', inputNum('liters', fr && !fr.amount ? fr.liters : '', '40.5', 'decimal').replace('<input ', '<input enterkeyhint="next" '))}</div>
         <div id="amountWrap">${field('결제 금액 (원) *', inputNum('amount', fr?.amount ?? '', '50000').replace('<input ', '<input enterkeyhint="next" '))}</div>
         ${field('리터당 단가 (원)', inputNum('pricePerLiter', fr ? fr.pricePerLiter ?? '' : fs.lastPrice ?? '', '1650'))}
       </div>
-      <div class="small muted num" id="fuelTotal"></div>
+      <div class="small muted" id="priceHint"></div>
+      <div class="fuel-calc num" id="fuelTotal"></div>
       <div><label class="check"><input type="checkbox" name="fullTank" ${!fr || fr.fullTank ? 'checked' : ''}> 가득 주유</label><div class="small muted">연비는 가득 주유와 가득 주유 사이에서 계산합니다.</div></div>
-      <div class="field"><span>주유소 (선택)</span>
-        <div style="display:flex;gap:6px">${inputText('station', fr?.station, 'GS칼텍스 천안점', 'style="flex:1" aria-label="주유소 이름"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
-        <div class="small muted" id="nearMsg"></div>
-        <div class="station-list" id="nearList"></div>
-      </div>
       <label class="check"><input type="checkbox" name="localPay" ${fr?.localPay ? 'checked' : ''}> 지역화폐로 결제</label>
       ${field('메모 (선택)', inputText('note', fr?.note, '고속도로, 셀프'))}`,
     actions: editActions(!!fr),
@@ -1624,12 +1646,32 @@ function formFuel(id) {
         const p = num(f.pricePerLiter.value);
         if (mode === 'amount') {
           const a = num(f.amount.value);
-          total.textContent = a > 0 && p > 0 ? `약 ${(Math.round((a / p) * 100) / 100).toFixed(2)} L` : a > 0 ? '단가를 넣으면 리터를 계산합니다.' : '';
+          total.textContent = a > 0 && p > 0 ? `주유량 ${(Math.round((a / p) * 100) / 100).toFixed(2)} L로 기록됩니다` : a > 0 ? '단가를 넣으면 주유량(L)을 계산합니다.' : '';
         } else {
           const l = num(f.liters.value);
           total.textContent = l > 0 && p > 0 ? `총액 ${fmtWon(l * p)}` : '';
         }
       };
+      // 주유소를 고르면 그 주유소에서 마지막으로 넣은 단가를 채움 (직접 고친 단가는 덮어쓰지 않음)
+      let priceTouched = !!fr;
+      const hint = $('#priceHint', b);
+      const applyStation = () => {
+        const sp = stationPrice(f.station.value, fr?.id);
+        if (findLocalPay(f.station.value)) f.localPay.checked = true;
+        if (!sp) return (hint.textContent = '');
+        const [, m, d] = sp.date.split('-');
+        if (!priceTouched) {
+          f.pricePerLiter.value = sp.price;
+          hint.textContent = `이 주유소 지난 단가(${+m}/${+d})를 넣었습니다. 오늘 주유기 단가와 다르면 고쳐 주세요.`;
+        } else if (num(f.pricePerLiter.value) !== sp.price) {
+          hint.textContent = `참고: 이 주유소 지난 단가 ${fmtKm(sp.price)}원 (${+m}/${+d})`;
+        } else hint.textContent = '';
+        upd();
+      };
+      f.pricePerLiter.addEventListener('input', () => {
+        priceTouched = true;
+        hint.textContent = '';
+      });
       const setMode = (m) => {
         mode = m;
         $('#litersWrap', b).hidden = m !== 'liters';
@@ -1645,8 +1687,9 @@ function formFuel(id) {
       f.liters.addEventListener('input', upd);
       f.amount.addEventListener('input', upd);
       f.pricePerLiter.addEventListener('input', upd);
-      f.station.addEventListener('change', () => {
-        if (findLocalPay(f.station.value)) f.localPay.checked = true;
+      f.station.addEventListener('change', applyStation);
+      f.station.addEventListener('input', () => {
+        if (pastStations().includes(f.station.value)) applyStation(); // 자동완성 목록에서 고른 경우
       });
       const msg = $('#nearMsg', b), list = $('#nearList', b);
       $('#nearBtn', b).addEventListener('click', () => {
@@ -1662,7 +1705,8 @@ function formFuel(id) {
               list.innerHTML = rows
                 .map((r, i) => {
                   const lp = findLocalPay(r.name);
-                  return `<button type="button" data-i="${i}"><span>${esc(r.name)} ${lp ? `<span class="badge accent">${esc(lp.card)}</span>` : ''}</span><span class="muted num">${fmt1(r.km)} km</span></button>`;
+                  const sp = stationPrice(r.name, fr?.id);
+                  return `<button type="button" data-i="${i}"><span>${esc(r.name)} ${lp ? `<span class="badge accent">${esc(lp.card)}</span>` : ''}</span><span class="muted num">${sp ? `지난 ${fmtKm(sp.price)}원 · ` : ''}${fmt1(r.km)} km</span></button>`;
                 })
                 .join('');
               list.querySelectorAll('button').forEach((btn) =>
@@ -1672,6 +1716,7 @@ function formFuel(id) {
                   f.localPay.checked = !!findLocalPay(r.name);
                   list.innerHTML = '';
                   msg.textContent = '';
+                  applyStation();
                 })
               );
             } catch (_) {
