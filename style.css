@@ -9,7 +9,7 @@
   --accent-soft: #f6e7eb;
   --ok: #3f7d5a;
   --ok-soft: #e5f1ea;
-  --warn: #a8691b;
+  --warn: #8a5410; /* 밝은 배경 위 작은 글자도 읽히도록 진하게 */
   --warn-soft: #f8eedd;
   --bad: #b23a3a;
   --bad-soft: #f8e3e3;
@@ -277,3 +277,20 @@ table.rows td { padding: 8px 4px; border-bottom: 1px solid var(--line); vertical
 @media (max-width: 380px) {
   .stat .value { font-size: 19px; }
 }
+
+/* ── 휴대폰에서 누르기 쉽게 ── */
+/* 아이폰은 16px보다 작은 입력칸을 누르면 화면을 확대하므로 16px로 맞춥니다. */
+input, select, textarea, .field input, .field select, .field textarea { font-size: 16px; }
+.btn { min-height: 44px; }
+.btn.small { min-height: 40px; padding: 8px 12px; }
+.del-btn { width: 44px; height: 44px; }
+.sync-dot { width: 44px; height: 44px; }
+.sync-dot::after { inset: 17px; }
+.chip { min-height: 40px; padding: 8px 14px; font-size: 14px; }
+.carbar .chip { min-height: 40px; padding: 9px 16px; }
+.check { min-height: 44px; }
+.check input { width: 22px; height: 22px; flex: none; }
+.tabbar button { font-size: 12px; min-height: 56px; }
+/* 키보드로 움직일 때 지금 위치가 보이도록 */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.field input:focus-visible, .field select:focus-visible, .field textarea:focus-visible { outline: none; }

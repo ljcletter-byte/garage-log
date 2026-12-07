@@ -74,12 +74,17 @@ async function dbGet(key) {
     r.onerror = () => reject(r.error);
   });
 }
+// 같은 앱을 탭 두 개로 열어 두었을 때 서로의 저장을 덮어쓰지 않도록, 저장할 때마다 다른 탭에 알립니다.
+const tabChannel = 'BroadcastChannel' in globalThis ? new BroadcastChannel('garage-log') : null;
 async function dbPut(values) {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite');
     for (const [k, v] of Object.entries(values)) tx.objectStore(STORE).put(v, k);
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => {
+      if (tabChannel) tabChannel.postMessage({ keys: Object.keys(values) });
+      resolve();
+    };
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
@@ -107,7 +112,8 @@ const emptyState = () => ({
   // prefs는 이 기기에만 해당하고 동기화하지 않습니다.
   prefs: { lastBackup: null, currentCarId: null, myName: '' },
 });
-const emptySync = () => ({ householdId: null, householdName: '', inviteCode: '', lastPull: null, lastSync: null, pending: {}, seq: 0 });
+// ver = 기록별로 마지막으로 확인한 서버 버전(updated_at). 다른 휴대폰이 그사이 고쳤는지 알아내는 데 씁니다.
+const emptySync = () => ({ householdId: null, householdName: '', inviteCode: '', lastPull: null, lastSync: null, pending: {}, seq: 0, ver: {} });
 let state = emptyState();
 let sync = emptySync();
 let session = null;
@@ -124,7 +130,7 @@ const NORM = {
     model: ss(v.model) || '',
     odometer: Math.round(nn(v.odometer) ?? 0),
     fuelType: ss(v.fuelType) || '휘발유',
-    photo: typeof v.photo === 'string' && v.photo.startsWith('data:image/') ? v.photo : null,
+    photo: typeof v.photo === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v.photo) ? v.photo : null,
     remindDays: nn(v.remindDays) ?? 30,
     remindKm: nn(v.remindKm) ?? 500,
     createdAt: ss(v.createdAt) || new Date().toISOString(),
@@ -195,6 +201,12 @@ function ensureCar() {
   if (!car()) state.prefs.currentCarId = sortedCars()[0]?.id ?? null;
 }
 const me = () => state.prefs.myName || null;
+// “이름”을/를 — 마지막 글자 받침에 맞춰 붙입니다(한글이 아니면 '을(를)').
+const eulReul = (w) => {
+  const c = String(w ?? '').trim().slice(-1).charCodeAt(0);
+  if (!(c >= 0xac00 && c <= 0xd7a3)) return '을(를)';
+  return (c - 0xac00) % 28 ? '을' : '를';
+};
 const byTag = (x) => (x.by ? ` · ${esc(x.by)}` : '');
 
 /* ───────────── 저장 ───────────── */
@@ -351,7 +363,7 @@ function carAlert(cid) {
   if (s.some((x) => x.s.state === 'soon')) return 'soon';
   return '';
 }
-const STATE_LABEL = { overdue: '기한 지남', soon: '곧 도래', ok: '정상', none: '기준 없음' };
+const STATE_LABEL = { overdue: '기한 지남', soon: '곧 할 때', ok: '정상', none: '날짜 미입력' };
 
 /* ───────────── 화면 공통 ───────────── */
 const TABS = ['home', 'maintenance', 'mileage', 'fuel', 'trips'];
@@ -397,10 +409,10 @@ function renderHeader() {
 function carBar() {
   const cars = sortedCars();
   if (!cars.length) return '';
-  return `<div class="carbar" role="tablist" aria-label="차 선택">${cars
+  return `<div class="carbar" role="group" aria-label="차 선택">${cars
     .map((v) => {
       const a = carAlert(v.id);
-      return `<button class="chip ${v.id === carId() ? 'on' : ''}" role="tab" aria-selected="${v.id === carId()}" data-action="pick-car" data-id="${esc(v.id)}">${esc(
+      return `<button class="chip ${v.id === carId() ? 'on' : ''}" aria-pressed="${v.id === carId()}" data-action="pick-car" data-id="${esc(v.id)}">${esc(
         v.nickname
       )}${a ? `<span class="dot ${a}" title="${STATE_LABEL[a]}"></span>` : ''}</button>`;
     })
@@ -510,7 +522,7 @@ function viewHome() {
       lb ? `마지막 백업 ${fmtD(lb)}.` : ''
     }</span></div><div class="btn-row" style="flex-direction:column"><button class="btn small" data-action="export">백업</button><button class="btn small" data-action="share">공유 켜기</button></div></div>`);
   if (sync.householdId && session && syncStatus === 'error')
-    notices.push(`<div class="notice warn"><div class="grow"><b>동기화하지 못했습니다</b><br><span class="small">${esc(syncError)} 기록은 이 기기에 안전하게 저장되어 있고, 다음에 다시 시도합니다.</span></div><button class="btn small" data-action="share">확인</button></div>`);
+    notices.push(`<div class="notice warn"><div class="grow"><b>동기화하지 못했습니다</b><br><span class="small">${esc(syncError)} 기록은 이 기기에 안전하게 저장되어 있고, 다음에 다시 시도합니다.</span></div><button class="btn small" data-action="share">자세히</button></div>`);
   if (sync.householdId && !session)
     notices.push(`<div class="notice warn"><div class="grow"><b>다시 로그인해 주세요</b><br><span class="small">로그인이 만료되어 동기화가 멈췄습니다. 기록은 이 기기에 저장되고 있습니다.</span></div><button class="btn small" data-action="share">로그인</button></div>`);
   const lastObs = obs[obs.length - 1];
@@ -523,7 +535,7 @@ function viewHome() {
   const items = sortedItems();
   const over = items.filter((x) => x.s.state === 'overdue').length;
   const soon = items.filter((x) => x.s.state === 'soon').length;
-  const summary = !items.length ? '정비 항목을 추가하세요' : over || soon ? [over && `${over}건 기한 지남`, soon && `${soon}건 곧 도래`].filter(Boolean).join(' · ') : '모두 정상';
+  const summary = !items.length ? '정비 항목을 추가하세요' : over || soon ? [over && `${over}건 기한 지남`, soon && `${soon}건 곧 할 때`].filter(Boolean).join(' · ') : '모두 정상';
 
   const recent = [
     ...ofCar('readings').map((r) => ({ date: r.date, t: '주행거리', d: `${fmtKm(r.odometer)} km`, by: r.by })),
@@ -539,7 +551,7 @@ function viewHome() {
       <button class="btn" data-action="add-reading">${ICON.gauge}주행거리</button>
       <button class="btn" data-action="add-record">${ICON.wrench}정비 완료</button>
       <button class="btn" data-action="add-fuel">${ICON.fuel}주유</button>
-      <button class="btn" data-tab-go="trips">${ICON.route}주행</button>
+      <button class="btn" data-tab-go="trips">${ICON.route}경로</button>
     </div>
     <div class="grid2 grid4">
       ${stat('현재 주행거리', fmtKm(cur), 'km', lastObs ? `${fmtD(lastObs.date)} 기록` : '')}
@@ -714,7 +726,7 @@ function viewFuel() {
                 ${delBtn('del-fuel', f.id, `${fmtD(f.date)} 주유 기록 삭제`)}</li>`;
               })
               .join('')}</ul>`
-          : empty('아직 주유 기록이 없습니다', '가득 주유를 두 번 기록하면 실제 연비가 나옵니다.')
+          : empty('아직 주유 기록이 없습니다', '가득 주유를 두 번 기록하면 실제 연비가 나옵니다.', '<button class="btn primary" data-action="add-fuel">첫 주유 기록</button>')
       }
       <p class="small muted" style="margin:10px 0 0">연비는 직전 가득 주유부터 이번 가득 주유까지 달린 거리를, 그 사이 넣은 기름 전체(부분 주유 포함)로 나눠 계산합니다.</p>
     </section>
@@ -759,7 +771,7 @@ function viewTrips() {
              <div class="muted num" id="recTime">${clockText(Date.now() - Date.parse(rec.startedAt))}</div>
              <div class="small muted" id="recStatus" style="margin:6px 0 12px">${recStatusText()}</div>
              <div class="btn-row" style="justify-content:center"><button class="btn primary" data-action="trip-stop">정지하고 저장</button><button class="btn" data-action="trip-cancel">취소</button></div>`
-          : `<h2 style="margin:0 0 4px">주행 기록하기</h2>
+          : `<h2 style="margin:0 0 4px">경로 기록하기</h2>
              <p class="small muted" style="margin:0 0 12px">출발 전에 시작하세요. <b>${esc(car().nickname)}</b>에 기록됩니다.</p>
              ${rec.status === 'denied' ? '<p class="form-error">위치 권한이 꺼져 있습니다. 브라우저 설정에서 허용하면 주행을 기록할 수 있습니다.</p>' : ''}
              ${rec.status === 'unsupported' ? '<p class="form-error">이 브라우저는 위치 기능을 지원하지 않습니다.</p>' : ''}
@@ -769,7 +781,7 @@ function viewTrips() {
       <p class="small muted" style="margin:12px 0 0">기록은 앱을 열어 둔 동안에만 됩니다. 기록 중에는 화면이 꺼지지 않게 유지합니다(지원 브라우저).</p>
     </section>
     <section class="panel">
-      <div class="panel-head"><div><h2>저장된 주행</h2><div class="sub">${trips.length}회${totalKm ? ` · 합계 ${fmt1(totalKm)} km` : ''}</div></div></div>
+      <div class="panel-head"><div><h2>저장된 경로</h2><div class="sub">${trips.length}회${totalKm ? ` · 합계 ${fmt1(totalKm)} km` : ''}</div></div></div>
       ${
         trips.length
           ? `<ul class="list">${trips
@@ -980,7 +992,7 @@ function formVehicle(id) {
       <div class="grid2">${field('현재 주행거리 (km) *', inputNum('odometer', v ? v.odometer : '', '45200'), '지금 계기판 숫자')}
       ${field('연료', `<select name="fuelType">${fuels.map((f) => `<option ${(v?.fuelType ?? '휘발유') === f ? 'selected' : ''}>${f}</option>`).join('')}</select>`)}</div>
       ${v ? `<div class="grid2">${field('미리 알림 (일)', inputNum('remindDays', v.remindDays ?? 30))}${field('미리 알림 (km)', inputNum('remindKm', v.remindKm ?? 500))}</div>
-        <small class="muted" style="margin-top:-6px">남은 기간이나 거리가 이 기준 안으로 들어오면 ‘곧 도래’로 표시합니다.</small>` : ''}
+        <small class="muted" style="margin-top:-6px">남은 기간이나 거리가 이 기준 안으로 들어오면 ‘곧 할 때’로 표시합니다.</small>` : ''}
       <div class="field"><span>차 사진 (선택)</span>
         <img id="photoPrev" class="photo-preview" alt="" ${photo ? `src="${esc(photo)}"` : 'hidden'}>
         <div class="btn-row"><label class="btn small">사진 선택<input id="photoInput" type="file" accept="image/*" hidden></label>
@@ -1011,7 +1023,7 @@ function formVehicle(id) {
       if (which === 'delete') {
         const n = ['readings', 'items', 'records', 'fuel', 'trips'].reduce((s, l) => s + ofCar(l, v.id).length, 0);
         confirmBox(
-          `“${v.nickname}”을(를) 삭제할까요?`,
+          `“${v.nickname}”${eulReul(v.nickname)} 삭제할까요?`,
           `이 차와 기록 ${n}건이 모두 삭제되고 되돌릴 수 없습니다.${sync.householdId ? ' 가족의 휴대폰에서도 삭제됩니다.' : ''}`,
           '차 삭제',
           async () => {
@@ -1038,7 +1050,7 @@ function formVehicle(id) {
         state.readings.push({ id: uid(), carId: nid, date: today(), odometer: data.odometer, note: '등록 시 주행거리', by: me() });
         state.prefs.currentCarId = nid;
         tab = 'home';
-        await commit(`“${nickname}”을(를) 등록했습니다. 이제 정비 항목을 추가해 보세요.`);
+        await commit(`“${nickname}”${eulReul(nickname)} 등록했습니다. 이제 정비 항목을 추가해 보세요.`);
       }
     },
   });
@@ -1105,7 +1117,7 @@ function formItem(id) {
     },
     onSubmit: async (fd, which) => {
       if (which === 'delete') {
-        confirmBox(`“${it.name}”을(를) 삭제할까요?`, '일정에서 사라집니다. 이 항목의 정비 이력은 그대로 남습니다.', '항목 삭제', async () => {
+        confirmBox(`“${it.name}”${eulReul(it.name)} 삭제할까요?`, '일정에서 사라집니다. 이 항목의 정비 이력은 그대로 남습니다.', '항목 삭제', async () => {
           state.items = state.items.filter((x) => x.id !== it.id);
           await commit('정비 항목을 삭제했습니다.');
         });
@@ -1238,10 +1250,10 @@ function formFuel() {
     title: '주유 기록',
     desc: '리터와 리터당 단가만 있으면 됩니다. 총액은 자동으로 계산합니다.',
     body: `${carNote()}
-      <div class="grid2">${field('날짜', inputDate('date'))}${field('주행거리 (km)', inputNum('odometer', currentKm()))}</div>
-      <div class="grid2">${field('주유량 (L) *', inputNum('liters', '', '40.5', 'decimal'))}${field('리터당 단가 (원)', inputNum('pricePerLiter', fs.lastPrice ?? '', '1650'))}</div>
+      <div class="grid2">${field('날짜', inputDate('date'))}${field('계기판 주행거리 (km) *', inputNum('odometer', '', `지난번 ${fmtKm(currentKm())}`).replace('<input ', '<input enterkeyhint="next" '))}</div>
+      <div class="grid2">${field('주유량 (L) *', inputNum('liters', '', '40.5', 'decimal').replace('<input ', '<input enterkeyhint="next" '))}${field('리터당 단가 (원)', inputNum('pricePerLiter', fs.lastPrice ?? '', '1650'))}</div>
       <div class="small muted num" id="fuelTotal"></div>
-      <label class="check"><input type="checkbox" name="fullTank" checked> 가득 주유 <span class="small muted">— 연비는 가득 주유 사이에서만 계산합니다</span></label>
+      <div><label class="check"><input type="checkbox" name="fullTank" checked> 가득 주유</label><div class="small muted">연비는 가득 주유와 가득 주유 사이에서 계산합니다.</div></div>
       <div class="field"><span>주유소 (선택)</span>
         <div style="display:flex;gap:6px">${inputText('station', '', 'GS칼텍스 천안점', 'style="flex:1"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
         <div class="small muted" id="nearMsg"></div>
@@ -1251,6 +1263,7 @@ function formFuel() {
       ${field('메모 (선택)', inputText('note', '', '고속도로, 셀프'))}`,
     onOpen: (b) => {
       const f = modalForm.elements;
+      setTimeout(() => f.odometer.focus(), 50); // 주유소에서 바로 계기판 숫자부터 입력
       const total = $('#fuelTotal', b);
       const upd = () => {
         const l = num(f.liters.value), p = num(f.pricePerLiter.value);
@@ -1304,13 +1317,14 @@ function formFuel() {
       const liters = num(fd.get('liters'));
       const price = num(fd.get('pricePerLiter'));
       if (!date) return '주유한 날짜를 선택해 주세요.';
-      if (km == null || Number.isNaN(km) || km < 0) return '주행거리를 km 단위로 입력해 주세요.';
+      if (km == null || Number.isNaN(km) || km < 0) return '계기판의 주행거리를 km 단위로 입력해 주세요.';
       if (!(liters > 0)) return '주유한 리터 수를 입력해 주세요.';
       if (Number.isNaN(price) || (price != null && price < 0)) return '단가는 숫자로 입력해 주세요.';
       const bad = checkOdometer(date, Math.round(km));
       if (bad) return bad;
+      const fid = uid();
       state.fuel.push({
-        id: uid(),
+        id: fid,
         carId: carId(),
         date,
         odometer: Math.round(km),
@@ -1322,7 +1336,8 @@ function formFuel() {
         note: fd.get('note').trim() || null,
         by: me(),
       });
-      await commit('주유를 저장했습니다.');
+      const eco = fuelStats().eco.get(fid);
+      await commit(eco ? `주유를 저장했습니다. 이번 연비 ${fmt1(eco)} km/L` : '주유를 저장했습니다.');
     },
   });
 }
@@ -1406,7 +1421,8 @@ async function setSession(j) {
   session = {
     access_token: j.access_token,
     refresh_token: j.refresh_token,
-    expires_at: j.expires_at || Math.floor(Date.now() / 1000) + (j.expires_in || 3600),
+    // 서버가 주는 expires_at 대신 '받은 순간의 이 기기 시각 + 유효 시간'으로 저장합니다(기기 시계가 틀려도 안전).
+    expires_at: Math.floor(Date.now() / 1000) + (j.expires_in || 3600),
     user: { id: j.user?.id ?? session?.user?.id, email: j.user?.email ?? session?.user?.email },
   };
   await dbPut({ session });
@@ -1416,9 +1432,8 @@ async function signOutLocal() {
   await dbPut({ session: null });
 }
 let refreshing = null;
-async function accessToken() {
-  if (!session) throw new HttpError(401, '로그인이 필요합니다.');
-  if (session.expires_at - 60 > Date.now() / 1000) return session.access_token;
+function refreshSession() {
+  if (!session) return Promise.reject(new HttpError(401, '로그인이 필요합니다.'));
   if (!refreshing) {
     refreshing = authCall('/token?grant_type=refresh_token', { refresh_token: session.refresh_token })
       .then(setSession)
@@ -1429,15 +1444,25 @@ async function accessToken() {
       })
       .finally(() => (refreshing = null));
   }
-  await refreshing;
+  return refreshing;
+}
+async function accessToken() {
+  if (!session) throw new HttpError(401, '로그인이 필요합니다.');
+  if (session.expires_at - 60 > Date.now() / 1000) return session.access_token;
+  await refreshSession();
   return session.access_token;
 }
-async function rest(method, path, body, prefer) {
+async function rest(method, path, body, prefer, retried = false) {
   const headers = { apikey: CFG.supabaseAnonKey, Authorization: 'Bearer ' + (await accessToken()), 'Content-Type': 'application/json' };
   if (prefer) headers.Prefer = prefer;
   const r = await fetch(apiBase() + '/rest/v1' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
+    // 토큰이 거부되면 바로 로그아웃하지 않고, 한 번 새로 받아서 다시 시도합니다.
+    if (r.status === 401 && !retried && session) {
+      await refreshSession();
+      return rest(method, path, body, prefer, true);
+    }
     if (r.status === 401) await signOutLocal();
     throw new HttpError(r.status, j.message || j.hint || `HTTP ${r.status}`);
   }
@@ -1456,14 +1481,11 @@ function trackChanges() {
   const now = flatten(state);
   for (const [id, v] of now) {
     const old = snapshot.get(id);
-    if (!old || old.json !== v.json) sync.pending[id] = { kind: v.kind, v: ++sync.seq };
+    // t = 이 기기에서 고친 시각. 두 휴대폰이 같은 기록을 고쳤을 때 더 나중에 고친 쪽을 남기는 데 씁니다.
+    if (!old || old.json !== v.json) sync.pending[id] = { kind: v.kind, v: ++sync.seq, t: Date.now() };
   }
-  for (const [id, v] of snapshot) if (!now.has(id)) sync.pending[id] = { kind: v.kind, deleted: true, v: ++sync.seq };
+  for (const [id, v] of snapshot) if (!now.has(id)) sync.pending[id] = { kind: v.kind, deleted: true, v: ++sync.seq, t: Date.now() };
   snapshot = now;
-}
-function markAllPending() {
-  for (const [id, v] of flatten(state)) sync.pending[id] = { kind: v.kind, v: ++sync.seq };
-  snapshot = flatten(state);
 }
 
 let syncStatus = 'off'; // off | ok | syncing | pending | offline | error | login
@@ -1533,70 +1555,108 @@ async function syncNow() {
     }
   }
 }
+// 고친 시각: 서버 기록에 함께 올린 _t(이 앱이 넣음). 없으면 서버 저장 시각.
+const editTime = (row) => Number(row.data?._t) || Date.parse(row.updated_at) || 0;
 async function pushPending() {
+  const hh = encodeURIComponent(sync.householdId);
   const ids = Object.keys(sync.pending);
   for (let i = 0; i < ids.length; i += 100) {
     const chunk = ids.slice(i, i + 100);
+    // 올리기 전에 서버의 현재 내용을 보고, 그사이 다른 휴대폰이 고치거나 지운 기록인지 확인합니다.
+    const inList = encodeURIComponent(chunk.map((id) => `"${String(id).replace(/[^\w-]/g, '')}"`).join(','));
+    const server = await rest('GET', `/entries?select=id,kind,data,deleted,updated_at&household_id=eq.${hh}&id=in.(${inList})`);
+    const srv = new Map((server || []).map((r) => [r.id, r]));
     const sent = {};
-    const rows = chunk.map((id) => {
+    const rows = [];
+    let localChanged = false;
+    for (const id of chunk) {
       const p = sync.pending[id];
+      if (!p) continue;
+      const obj = p.deleted ? null : state[LIST_OF[p.kind]].find((o) => o.id === id);
+      const mineDeleted = !obj;
+      const s = srv.get(id);
+      // 이 기기가 마지막으로 본 뒤 서버 내용이 바뀌었으면 충돌. 삭제가 이기고, 아니면 더 나중에 고친 쪽이 이깁니다.
+      if (s && id in sync.ver && s.updated_at !== sync.ver[id]) {
+        const theirsWins = s.deleted || (!mineDeleted && editTime(s) > (p.t || 0));
+        if (theirsWins) {
+          delete sync.pending[id];
+          if (applyRemote(s, true)) localChanged = true;
+          continue;
+        }
+      }
       sent[id] = p.v;
-      if (p.deleted) return { household_id: sync.householdId, id, kind: p.kind, data: null, deleted: true };
-      const obj = state[LIST_OF[p.kind]].find((o) => o.id === id);
-      return obj
-        ? { household_id: sync.householdId, id, kind: p.kind, data: obj, deleted: false }
-        : { household_id: sync.householdId, id, kind: p.kind, data: null, deleted: true };
-    });
-    await rest('POST', '/entries?on_conflict=household_id,id', rows, 'resolution=merge-duplicates,return=minimal');
+      rows.push(
+        mineDeleted
+          ? { household_id: sync.householdId, id, kind: p.kind, data: null, deleted: true }
+          : { household_id: sync.householdId, id, kind: p.kind, data: { ...obj, _t: p.t || Date.now() }, deleted: false }
+      );
+    }
+    if (rows.length) {
+      const res = await rest('POST', '/entries?on_conflict=household_id,id&select=id,updated_at', rows, 'resolution=merge-duplicates,return=representation');
+      for (const r of res || []) sync.ver[r.id] = r.updated_at;
+    }
     // 올리는 사이에 다시 바뀐 기록은 남겨 두었다가 다음에 올립니다.
-    for (const id of chunk) if (sync.pending[id] && sync.pending[id].v === sent[id]) delete sync.pending[id];
-    await dbPut({ sync });
+    for (const id of Object.keys(sent)) if (sync.pending[id] && sync.pending[id].v === sent[id]) delete sync.pending[id];
+    if (localChanged) {
+      ensureCar();
+      snapshot = flatten(state);
+      await dbPut({ state, sync });
+      redraw();
+    } else await dbPut({ sync });
+  }
+}
+// 입력 중인 양식을 방해하지 않도록, 대화상자가 열려 있으면 닫힐 때 다시 그립니다.
+function redraw() {
+  if (!modal.open) render();
+  else {
+    needRender = true;
+    renderHeader();
   }
 }
 async function pullRemote() {
   // 서버 시각 기준. 같은 시각에 들어온 기록을 놓치지 않도록 10초 겹쳐서 가져옵니다(중복은 무시됨).
-  let cursor = sync.lastPull ? new Date(Date.parse(sync.lastPull.replace(/(\.\d{3})\d+/, '$1')) - 10000).toISOString() : '1970-01-01T00:00:00.000Z';
-  let op = 'gte';
+  const start = sync.lastPull ? new Date(Date.parse(sync.lastPull.replace(/(\.\d{3})\d+/, '$1')) - 10000).toISOString() : '1970-01-01T00:00:00.000Z';
+  const hh = encodeURIComponent(sync.householdId);
+  let after = null; // 페이지 경계: (updated_at, id) 순서로 이어 받아서 같은 시각의 기록도 빠뜨리지 않습니다.
   let changed = false;
   let maxTs = sync.lastPull;
   for (;;) {
-    const rows = await rest(
-      'GET',
-      `/entries?select=id,kind,data,deleted,updated_at&household_id=eq.${encodeURIComponent(sync.householdId)}&updated_at=${op}.${encodeURIComponent(cursor)}&order=updated_at.asc&limit=500`
-    );
+    const filter = after
+      ? 'or=' + encodeURIComponent(`(updated_at.gt."${after.ts}",and(updated_at.eq."${after.ts}",id.gt."${after.id}"))`)
+      : 'updated_at=gte.' + encodeURIComponent(start);
+    const rows = await rest('GET', `/entries?select=id,kind,data,deleted,updated_at&household_id=eq.${hh}&${filter}&order=updated_at.asc,id.asc&limit=500`);
     for (const row of rows) {
       if (applyRemote(row)) changed = true;
       if (!maxTs || row.updated_at > maxTs) maxTs = row.updated_at;
     }
     if (rows.length < 500) break;
-    cursor = rows[rows.length - 1].updated_at;
-    op = 'gt';
+    const last = rows[rows.length - 1];
+    after = { ts: last.updated_at, id: last.id };
   }
   sync.lastPull = maxTs;
   if (changed) {
     ensureCar();
     snapshot = flatten(state);
     await dbPut({ state, sync });
-    // 입력 중인 양식을 방해하지 않도록, 대화상자가 열려 있으면 닫힐 때 다시 그립니다.
-    if (!modal.open) render();
-    else {
-      needRender = true;
-      renderHeader();
-    }
+    redraw();
   }
 }
-function applyRemote(row) {
-  if (sync.pending[row.id]) return false; // 이 기기에서 바꾼 뒤 아직 못 올린 기록은 이 기기 내용을 우선
+function applyRemote(row, force = false) {
+  if (!force && sync.pending[row.id]) return false; // 이 기기에서 바꾼 뒤 아직 못 올린 기록은 올릴 때 비교합니다
   const list = LIST_OF[row.kind];
   if (!list) return false;
+  sync.ver[row.id] = row.updated_at;
   const idx = state[list].findIndex((o) => o.id === row.id);
   if (row.deleted) {
     if (idx < 0) return false;
     state[list].splice(idx, 1);
     return true;
   }
-  const obj = row.data && NORM[row.kind]({ ...row.data, id: row.id }, row.data.carId);
-  if (!obj) return false;
+  const norm = row.data && NORM[row.kind]({ ...row.data, id: row.id }, row.data.carId);
+  if (!norm) return false;
+  // 이 버전이 모르는 새 항목(새 버전 앱이 넣은 것)도 지우지 않고 그대로 둡니다.
+  const obj = { ...row.data, ...norm };
+  delete obj._t;
   if (idx >= 0) {
     if (JSON.stringify(state[list][idx]) === JSON.stringify(obj)) return false;
     state[list][idx] = obj;
@@ -1605,13 +1665,27 @@ function applyRemote(row) {
 }
 async function joinedHousehold(h) {
   sync = { ...emptySync(), householdId: h.id, householdName: h.name, inviteCode: h.invite_code };
-  markAllPending(); // 이 기기에 있던 기록도 가족과 합칩니다
+  snapshot = flatten(state);
   await dbPut({ sync });
   syncStatus = 'ok';
+  // 가족 기록을 먼저 받은 뒤, 이 기기에만 있는 기록만 올립니다.
+  // (다시 참여할 때 이 기기의 옛 내용이 가족이 고친 기록을 덮어쓰지 않도록)
+  await pullRemote();
+  for (const [id, v] of flatten(state)) if (!(id in sync.ver)) sync.pending[id] = { kind: v.kind, v: ++sync.seq, t: Date.now() };
+  snapshot = flatten(state);
+  await dbPut({ state, sync });
   await syncNow();
   render();
 }
 async function leaveHousehold() {
+  // 서버의 가족 명단에서도 빠집니다(휴대폰을 잃어버렸을 때 그 계정이 기록을 계속 보지 못하도록).
+  if (session && sync.householdId) {
+    try {
+      await rest('DELETE', `/members?household_id=eq.${encodeURIComponent(sync.householdId)}&user_id=eq.${encodeURIComponent(session.user.id)}`);
+    } catch (e) {
+      console.warn('leave', e);
+    }
+  }
   sync = emptySync();
   snapshot = new Map();
   syncStatus = 'off';
@@ -1888,7 +1962,10 @@ function askRestore(text) {
     for (const [, list] of KINDS) {
       for (const o of next[list]) {
         const i = state[list].findIndex((x) => x.id === o.id);
-        if (i >= 0) state[list][i] = o;
+        // 가족 공유 중에는 이미 있는 기록을 옛 백업 내용으로 덮지 않고, 없는 기록만 더합니다.
+        if (i >= 0) {
+          if (!sync.householdId) state[list][i] = o;
+        }
         else state[list].push(o);
       }
     }
@@ -1911,7 +1988,7 @@ function askRestore(text) {
       canReplace
         ? '<b>합치기</b>: 지금 기록은 두고 백업의 차와 기록을 더합니다. 같은 기록은 백업 내용으로 바뀝니다.<br><b>바꾸기</b>: 지금 이 기기의 기록을 지우고 백업 내용으로 바꿉니다.'
         : sync.householdId
-        ? '지금 기록은 두고 백업의 차와 기록을 더합니다. 가족 공유 중이라 가족의 휴대폰에도 반영됩니다.'
+        ? '지금 기록은 그대로 두고, 백업에만 있는 차와 기록을 더합니다. 가족 공유 중이라 가족의 휴대폰에도 반영됩니다.'
         : '백업의 차와 기록을 불러옵니다.'
     }</p>`,
     actions: `<button type="button" class="btn" data-close>취소</button>${canReplace ? '<button type="submit" class="btn" value="replace">바꾸기</button>' : ''}<button type="submit" class="btn primary" value="merge">${canReplace ? '합치기' : '불러오기'}</button>`,
@@ -2009,6 +2086,49 @@ setInterval(() => {
   if (document.visibilityState === 'visible') syncNow();
 }, 30000);
 
+// 다른 탭이 저장하면 이 탭도 저장된 내용을 다시 읽습니다(묵은 내용으로 덮어쓰지 않도록).
+if (tabChannel) {
+  tabChannel.onmessage = async (e) => {
+    const keys = e.data?.keys || [];
+    try {
+      if (keys.includes('session')) {
+        const ss2 = await dbGet('session');
+        session = ss2 && ss2.refresh_token ? ss2 : null;
+      }
+      if (!keys.includes('state') && !keys.includes('sync')) return renderSyncDot();
+      const [saved, savedSync] = await Promise.all([dbGet('state'), dbGet('sync')]);
+      if (saved) state = toV2(saved);
+      sync = savedSync && savedSync.householdId ? { ...emptySync(), ...savedSync } : emptySync();
+      ensureCar();
+      snapshot = flatten(state);
+      redraw();
+    } catch (err) {
+      console.warn('tab sync', err);
+    }
+  };
+}
+
+// 새 버전이 설치되면 바로 적용합니다. 입력 중이거나 경로를 기록 중이면 다음에 열 때 적용됩니다.
+function watchUpdates() {
+  if (!('serviceWorker' in navigator) || !location.protocol.startsWith('http')) return;
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return;
+    if (modal.open || rec.active) {
+      toast('새 버전이 준비됐습니다. 앱을 다시 열면 적용됩니다.');
+      return;
+    }
+    reloaded = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
+  }).catch(() => {});
+}
+
 /* ───────────── 시작 ───────────── */
 (async function init() {
   try {
@@ -2018,7 +2138,11 @@ setInterval(() => {
       ensureCar();
       if (saved.version !== 2) await dbPut({ state }); // 1대용 이전 형식을 새 형식으로 옮겨 저장
     }
-    if (savedSync && savedSync.householdId) sync = { ...emptySync(), ...savedSync };
+    if (savedSync && savedSync.householdId) {
+      sync = { ...emptySync(), ...savedSync };
+      // 이전 버전에서 올라온 경우: 기록별 서버 버전을 처음부터 다시 받아 둡니다.
+      if (!savedSync.ver) sync.lastPull = null;
+    }
     if (savedSession && savedSession.refresh_token) session = savedSession;
     snapshot = flatten(state);
     // 마지막 저장 이후 아직 표시되지 않은 변경이 있으면 스냅샷을 서버 기준으로 맞출 방법이 없으므로,
@@ -2036,7 +2160,5 @@ setInterval(() => {
     else if (tab === 'mileage') formReading();
   }
   scheduleSync(0);
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
-  }
+  watchUpdates();
 })();
