@@ -563,7 +563,7 @@ function viewHome() {
   const recent = [
     ...ofCar('readings').map((r) => ({ date: r.date, t: '주행거리', d: `${fmtKm(r.odometer)} km`, by: r.by })),
     ...ofCar('records').map((r) => ({ date: r.date, t: '정비', d: `${r.name}${r.cost ? ' · ' + fmtWon(r.cost) : ''}`, by: r.by })),
-    ...ofCar('fuel').map((f) => ({ date: f.date, t: '주유', d: `${fmt1(f.liters)} L${f.pricePerLiter ? ' · ' + fmtWon(fuelCost(f)) : ''}`, by: f.by })),
+    ...ofCar('fuel').map((f) => ({ date: f.date, t: '주유', d: `${fmt1(f.liters)} L${fuelCost(f) ? ' · ' + fmtWon(fuelCost(f)) : ''}`, by: f.by })),
   ]
     .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, 5);
@@ -592,6 +592,7 @@ function viewHome() {
           : empty('아직 예정된 정비가 없습니다', '엔진오일, 타이어 위치 교환, 정기검사처럼 항목을 추가하면 남은 기간을 세어 드립니다.', '<button class="btn primary" data-action="add-item">정비 항목 추가</button>')
       }
     </section>
+    ${homeCostPanel()}
     <section class="panel">
       <div class="panel-head"><h2>최근 기록</h2></div>
       ${
@@ -605,6 +606,224 @@ function viewHome() {
   </div>`;
 }
 
+/* ───────────── 비용 통계 ───────────── */
+// 만원 단위 짧은 표기(그래프 글자용)
+const fmtMan = (n) => (!n ? '' : n >= 100000 ? `${Math.round(n / 10000)}만` : n >= 10000 ? `${(Math.round(n / 1000) / 10).toFixed(1)}만` : `${Math.round(n / 1000)}천`);
+function kmInYear(year, cid) {
+  const o = observations(cid);
+  let sum = 0;
+  for (let m = 1; m <= 12; m++) sum += kmInMonth(`${year}-${pad(m)}`, o);
+  return sum;
+}
+function costData(year, cids) {
+  const months = Array.from({ length: 12 }, (_, i) => ({ label: `${i + 1}월`, short: String(i + 1), fuel: 0, maint: 0 }));
+  let fuel = 0, maint = 0, local = 0, liters = 0;
+  const stations = new Map();
+  const perCar = new Map(cids.map((c) => [c, 0]));
+  for (const f of state.fuel) {
+    if (!cids.includes(f.carId) || !f.date.startsWith(year)) continue;
+    const c = fuelCost(f);
+    fuel += c;
+    liters += f.liters;
+    if (f.localPay) local += c;
+    months[Number(f.date.slice(5, 7)) - 1].fuel += c;
+    perCar.set(f.carId, perCar.get(f.carId) + c);
+    if (f.station && f.pricePerLiter) {
+      const st = stations.get(f.station) || { name: f.station, n: 0, sum: 0 };
+      st.n++;
+      st.sum += f.pricePerLiter;
+      stations.set(f.station, st);
+    }
+  }
+  for (const r of state.records) {
+    if (!cids.includes(r.carId) || !r.date.startsWith(year) || !r.cost) continue;
+    maint += r.cost;
+    months[Number(r.date.slice(5, 7)) - 1].maint += r.cost;
+    perCar.set(r.carId, perCar.get(r.carId) + r.cost);
+  }
+  const km = cids.reduce((sum, c) => sum + kmInYear(year, c), 0);
+  return { months, fuel, maint, total: fuel + maint, local, liters, km, perCar, stations: [...stations.values()].sort((a, b) => b.n - a.n).slice(0, 5) };
+}
+// 월별 주유비 + 정비비 쌓은 막대
+function costChart(months) {
+  const W = 640, H = 230, T = 30, B = 34, gap = 8;
+  const max = Math.max(...months.map((m) => m.fuel + m.maint), 1);
+  const bw = (W - gap * (months.length + 1)) / months.length;
+  const sc = (v) => (v / max) * (H - T - B);
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="월별 차량비 막대그래프">
+    <line class="axis" x1="0" y1="${H - B}" x2="${W}" y2="${H - B}"/>
+    ${months
+      .map((m, i) => {
+        const x = gap + i * (bw + gap);
+        const hf = sc(m.fuel), hm = sc(m.maint);
+        return `<rect class="bar-rect" x="${x.toFixed(1)}" y="${(H - B - hf).toFixed(1)}" width="${bw.toFixed(1)}" height="${hf.toFixed(1)}" rx="4"/>
+          <rect class="bar-maint" x="${x.toFixed(1)}" y="${(H - B - hf - hm).toFixed(1)}" width="${bw.toFixed(1)}" height="${hm.toFixed(1)}" rx="4"/>
+          <text x="${(x + bw / 2).toFixed(1)}" y="${(H - B - hf - hm - 6).toFixed(1)}" text-anchor="middle">${fmtMan(m.fuel + m.maint)}</text>
+          <text x="${(x + bw / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle">${m.short}</text>`;
+      })
+      .join('')}
+  </svg>`;
+}
+// 날짜별 값 꺾은선 (유가 추이)
+function valueChart(points, fmtV, label) {
+  const W = 640, H = 220, L = 92, R = 12, T = 16, B = 38;
+  const x0 = parseD(points[0].date).getTime();
+  const x1 = Math.max(parseD(points[points.length - 1].date).getTime(), x0 + 864e5);
+  let y0 = Math.min(...points.map((p) => p.v)), y1 = Math.max(...points.map((p) => p.v));
+  if (y1 - y0 < 20) { y0 -= 10; y1 += 10; }
+  const sx = (d) => L + ((parseD(d).getTime() - x0) / (x1 - x0)) * (W - L - R);
+  const sy = (v) => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  const path = points.map((p, i) => `${i ? 'L' : 'M'}${sx(p.date).toFixed(1)},${sy(p.v).toFixed(1)}`).join('');
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">
+    <line class="axis" x1="${L}" y1="${H - B}" x2="${W - R}" y2="${H - B}"/>
+    <path class="line" d="${path}"/>
+    ${points.length <= 60 ? points.map((p) => `<circle class="dot" cx="${sx(p.date).toFixed(1)}" cy="${sy(p.v).toFixed(1)}" r="3.5"/>`).join('') : ''}
+    <text x="${L - 8}" y="${sy(y1) + 7}" text-anchor="end">${fmtV(y1)}</text>
+    <text x="${L - 8}" y="${sy(y0) + 7}" text-anchor="end">${fmtV(y0)}</text>
+    <text x="${L}" y="${H - 8}">${fmtD(points[0].date)}</text>
+    <text x="${W - R}" y="${H - 8}" text-anchor="end">${fmtD(points[points.length - 1].date)}</text>
+  </svg>`;
+}
+function homeCostPanel() {
+  const year = today().slice(0, 4);
+  const d = costData(year, [carId()]);
+  if (!d.total) return '';
+  return `<section class="panel">
+      <div class="panel-head"><div><h2>올해 차량비 <span class="num">${fmtWon(d.total)}</span></h2><div class="sub">주유 ${fmtWon(d.fuel)} · 정비 ${fmtWon(d.maint)}${d.km ? ` · km당 ${fmtKm(d.total / d.km)}원` : ''}</div></div><button class="btn ghost" data-action="stats">통계</button></div>
+    </section>`;
+}
+function viewStats() {
+  let scope = state.vehicles.length > 1 ? 'all' : 'car';
+  const years = [...new Set([today().slice(0, 4), ...state.fuel.map((f) => f.date.slice(0, 4)), ...state.records.map((r) => r.date.slice(0, 4))])].sort().reverse().slice(0, 4);
+  let year = years[0];
+  const draw = (b) => {
+    const cids = scope === 'all' ? state.vehicles.map((v) => v.id) : [carId()];
+    const d = costData(year, cids);
+    const since = addMonths(today(), -12);
+    // 단가 추이는 지금 차와 같은 연료의 차들만, 같은 날은 평균으로 (휘발유·경유를 섞지 않도록)
+    const ft = car().fuelType;
+    const sameFuel = state.vehicles.filter((v) => v.fuelType === ft).map((v) => v.id);
+    const byDay = new Map();
+    for (const f of state.fuel) {
+      if (!sameFuel.includes(f.carId) || !f.pricePerLiter || f.date < since) continue;
+      const x = byDay.get(f.date) || { n: 0, sum: 0 };
+      x.n++;
+      x.sum += f.pricePerLiter;
+      byDay.set(f.date, x);
+    }
+    const prices = [...byDay].sort((a, b) => a[0].localeCompare(b[0])).map(([date, x]) => ({ date, v: Math.round(x.sum / x.n) }));
+    const monthsWithCost = d.months.filter((m) => m.fuel + m.maint).length;
+    b.innerHTML = `
+      ${state.vehicles.length > 1 ? `<div class="seg" role="group" aria-label="차 범위">
+        <button type="button" class="chip ${scope === 'all' ? 'on' : ''}" data-scope="all" aria-pressed="${scope === 'all'}">모든 차</button>
+        <button type="button" class="chip ${scope === 'car' ? 'on' : ''}" data-scope="car" aria-pressed="${scope === 'car'}">${esc(car().nickname)}</button></div>` : ''}
+      <div class="chips-pick">${years.map((y) => `<button type="button" class="chip ${y === year ? 'on' : ''}" data-year="${y}" aria-pressed="${y === year}">${y}년</button>`).join('')}</div>
+      <div class="grid2">
+        ${stat('합계', fmtKm(d.total), '원', monthsWithCost ? `월평균 ${fmtWon(d.total / monthsWithCost)}` : '')}
+        ${stat('km당 비용', d.km && d.total ? fmtKm(d.total / d.km) : '—', d.km && d.total ? '원' : '', d.km ? `${fmtKm(d.km)} km 주행` : '주행거리 기록 필요')}
+        ${stat('주유비', fmtKm(d.fuel), '원', d.liters ? `${fmt1(d.liters)} L` : '')}
+        ${stat('정비비', fmtKm(d.maint), '원')}
+      </div>
+      ${d.local ? `<div class="small muted">지역화폐로 결제한 주유비 ${fmtWon(d.local)}</div>` : ''}
+      <div>
+        <h3 style="margin:4px 0 2px;font-size:15px">월별 차량비</h3>
+        <div class="small muted legend-row"><span class="legend fuel" style="margin-left:0"></span>주유<span class="legend maint"></span>정비</div>
+        ${d.total ? costChart(d.months) : empty('이 해에는 비용 기록이 없습니다', '주유 금액이나 정비 비용을 넣으면 여기에 모입니다.')}
+      </div>
+      ${scope === 'all' && state.vehicles.length > 1 && d.total ? `<ul class="list">${sortedCars().map((v) => `<li><div class="grow"><div class="title">${esc(v.nickname)}</div></div><div class="right num">${fmtWon(d.perCar.get(v.id) || 0)}</div></li>`).join('')}</ul>` : ''}
+      <div>
+        <h3 style="margin:4px 0;font-size:15px">${esc(ft)} 단가 추이 <span class="small muted">최근 12개월</span></h3>
+        ${prices.length >= 2 ? valueChart(prices, (v) => `${fmtKm(v)}원`, '리터당 단가 추이') : empty('단가 기록이 부족합니다', '주유할 때 리터당 단가를 넣으면 추이가 그려집니다.')}
+      </div>
+      ${d.stations.length ? `<div><h3 style="margin:4px 0;font-size:15px">자주 간 주유소 평균 단가 <span class="small muted">${year}년</span></h3>
+        <ul class="list">${d.stations.map((st) => `<li><div class="grow"><div class="title">${esc(st.name)}</div><div class="meta">${st.n}회</div></div><div class="right num">${fmtKm(st.sum / st.n)}원/L</div></li>`).join('')}</ul></div>` : ''}`;
+    b.querySelectorAll('[data-scope]').forEach((c) => c.addEventListener('click', () => { scope = c.dataset.scope; draw(b); }));
+    b.querySelectorAll('[data-year]').forEach((c) => c.addEventListener('click', () => { year = c.dataset.year; draw(b); }));
+  };
+  openModal({
+    title: '비용 통계',
+    desc: '주유비(결제 금액)와 정비 기록의 비용을 모아 봅니다.',
+    actions: '<button type="button" class="btn primary" data-close>닫기</button>',
+    onOpen: draw,
+  });
+}
+
+/* ───────────── 휴대폰 캘린더로 정비 일정 내보내기 (.ics) ───────────── */
+function exportCalendar() {
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//garage-log//KO', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:차계부 정비 일정'];
+  const icsText = (t) => String(t).replace(/[\\;,]/g, (c) => '\\' + c).replace(/\n/g, '\\n');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  let n = 0;
+  for (const v of sortedCars()) {
+    for (const { it, s } of sortedItems(v.id)) {
+      // 날짜 기한과 주행 페이스 예상일 중 먼저 오는 날
+      let date = s.next || s.dueDate;
+      if (!date || s.state === 'none') continue;
+      const late = date <= today();
+      if (late) date = addDays(today(), 1); // 이미 지난 일정은 내일로
+      const guess = !it.dueDate && !!s.projDate && s.next === s.projDate && s.projDate !== s.dueDate;
+      const d = date.replaceAll('-', '');
+      const end = addDays(date, 1).replaceAll('-', '');
+      const desc = [late ? '기한이 지났습니다.' : '', itemDetail(s), guess ? '주행 페이스로 계산한 예상일입니다.' : '', '차계부 앱에서 내보냄'].filter(Boolean).join('\n');
+      lines.push(
+        'BEGIN:VEVENT',
+        `UID:${it.id}@garage-log`,
+        `DTSTAMP:${stamp}`,
+        `DTSTART;VALUE=DATE:${d}`,
+        `DTEND;VALUE=DATE:${end}`,
+        `SUMMARY:${icsText(`🔧 ${v.nickname} · ${it.name}${guess ? ' (예상)' : ''}`)}`,
+        `DESCRIPTION:${icsText(desc)}`,
+        'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(it.name)}`, 'TRIGGER:-P7D', 'END:VALARM',
+        'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(it.name)}`, 'TRIGGER:-PT15H', 'END:VALARM',
+        'END:VEVENT'
+      );
+      n++;
+    }
+  }
+  lines.push('END:VCALENDAR');
+  if (!n) return toast('캘린더에 넣을 일정이 없습니다. 정비 항목에 마지막 정비나 만기일을 넣어 주세요.');
+  // 캘린더 파일 규칙: 한 줄이 75바이트를 넘으면 접어서 다음 줄을 공백으로 시작
+  const enc = new TextEncoder();
+  const fold = (line) => {
+    const out = [];
+    let cur = '';
+    for (const ch of line) {
+      if (enc.encode(cur + ch).length > (out.length ? 74 : 75)) {
+        out.push(cur);
+        cur = ch;
+      } else cur += ch;
+    }
+    out.push(cur);
+    return out.join('\r\n ');
+  };
+  const ics = lines.map(fold).join('\r\n') + '\r\n';
+  const name = `차계부-정비일정-${today()}.ics`;
+  const file = new File([ics], name, { type: 'text/calendar' });
+  confirmBox(
+    `정비 일정 ${n}건을 캘린더 파일로 만들까요?`,
+    '파일을 열면 휴대폰 캘린더에 일정이 추가되고, 7일 전과 전날 오전 9시에 알림이 옵니다. 날짜가 바뀌면 다시 내보내세요(같은 일정은 새 날짜로 바뀝니다). 아이폰에서 홈 화면 앱으로 잘 안 열리면 사파리에서 열어 주세요.',
+    '파일 만들기',
+    async () => {
+      if (navigator.canShare && navigator.canShare({ files: [file] }) && /iPhone|iPad|Android/i.test(navigator.userAgent)) {
+        try {
+          await navigator.share({ files: [file], title: '차계부 정비 일정' });
+          return;
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+        }
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      toast('캘린더 파일을 만들었습니다. 파일을 열어 캘린더에 추가하세요.');
+    }
+  );
+}
+
 /* ───────────── 화면: 정비 ───────────── */
 function viewMaintenance() {
   const items = sortedItems();
@@ -613,6 +832,7 @@ function viewMaintenance() {
   return `<div class="stack">
     <section class="panel">
       <div class="panel-head"><div><h2>정비 일정</h2><div class="sub">현재 ${fmtKm(currentKm())} km, 오늘 ${fmtD(today())} 기준</div></div><button class="btn small" data-action="add-item">항목 추가</button></div>
+      ${items.some((x) => x.s.next || x.s.dueDate) ? '<button class="btn ghost small" data-action="calendar" style="justify-self:start;margin:-4px 0 6px">📅 휴대폰 캘린더에 정비 일정 넣기</button>' : ''}
       ${
         items.length
           ? `<ul class="list">${items.map(({ it, s }) => itemRow(it, s)).join('')}</ul>`
@@ -731,6 +951,7 @@ function viewFuel() {
     <div class="btn-row">
       <button class="btn primary" data-action="add-fuel">주유 기록</button>
       <button class="btn" data-action="localpay">지역화폐 가맹 주유소</button>
+      <button class="btn" data-action="stats">비용 통계</button>
     </div>
     <section class="panel">
       <div class="panel-head"><div><h2>주유 내역</h2><div class="sub">${rows.length}건</div></div></div>
@@ -2202,6 +2423,8 @@ const actions = {
   'add-record': (id) => formRecord(id),
   'add-fuel': () => formFuel(),
   localpay: formLocalPay,
+  stats: () => viewStats(),
+  calendar: () => exportCalendar(),
   export: exportBackup,
   'import-file': importFile,
   'trip-start': startTrip,

@@ -319,3 +319,11 @@ input, select, textarea, .field input, .field select, .field textarea { font-siz
   .modal-actions .btn.primary { flex: 1; }
   .modal-actions:has(.spacer) .btn.primary { flex: 1 1 auto; }
 }
+
+/* 비용 통계 */
+.chart .bar-maint { fill: var(--ok); opacity: 0.85; }
+.legend-row { flex: none; white-space: nowrap; padding-right: 4px; }
+.legend { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin: 0 4px 0 10px; vertical-align: -1px; }
+.legend.fuel { background: var(--accent); }
+.legend.maint { background: var(--ok); }
+.modal-body .list .right { padding-right: 10px; } /* 스크롤 막대에 가리지 않도록 */
