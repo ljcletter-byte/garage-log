@@ -1,7 +1,7 @@
 /* 차계부 서비스 워커 — 앱 파일을 캐시해서 인터넷 없이도 열리게 합니다.
    기록 데이터는 IndexedDB에 있으므로 여기서는 다루지 않습니다.
    앱 파일을 고친 뒤에는 VERSION 숫자를 올려야 사용자 기기에 새 버전이 적용됩니다. */
-const VERSION = 'v4';
+const VERSION = 'v5';
 const CACHE = `garage-log-${VERSION}`;
 const FILES = [
   './',

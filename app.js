@@ -110,7 +110,7 @@ const emptyState = () => ({
   fuel: [],
   trips: [],
   // prefs는 이 기기에만 해당하고 동기화하지 않습니다.
-  prefs: { lastBackup: null, currentCarId: null, myName: '' },
+  prefs: { lastBackup: null, currentCarId: null, myName: '', fuelMode: 'liters' },
 });
 // ver = 기록별로 마지막으로 확인한 서버 버전(updated_at). 다른 휴대폰이 그사이 고쳤는지 알아내는 데 씁니다.
 const emptySync = () => ({ householdId: null, householdName: '', inviteCode: '', lastPull: null, lastSync: null, pending: {}, seq: 0, ver: {} });
@@ -143,6 +143,7 @@ const NORM = {
       : {
           id: ss(i.id) || uid(), carId: ss(i.carId) || cid, name: String(i.name), intervalKm: nn(i.intervalKm), intervalMonths: nn(i.intervalMonths),
           lastKm: nn(i.lastKm), lastDate: i.lastDate ? dd(i.lastDate) : null, note: ss(i.note),
+          dueDate: i.dueDate ? dd(i.dueDate) : null, // 만기일형(보험·자동차세·정기검사): 다음 만기일
         },
   record: (r, cid) =>
     !r.name
@@ -150,13 +151,15 @@ const NORM = {
       : {
           id: ss(r.id) || uid(), carId: ss(r.carId) || cid, itemId: ss(r.itemId), name: String(r.name), date: dd(r.date), odometer: nn(r.odometer),
           cost: nn(r.cost), note: ss(r.note), by: ss(r.by),
+          // 이 기록이 주기를 새로 시작하기 전의 마지막 정비(기록을 지우면 여기로 되돌림)
+          prevLastDate: r.prevLastDate ? dd(r.prevLastDate) : null, prevLastKm: nn(r.prevLastKm),
         },
   fuel: (f, cid) =>
     !(nn(f.liters) > 0) || nn(f.odometer) == null
       ? null
       : {
           id: ss(f.id) || uid(), carId: ss(f.carId) || cid, date: dd(f.date), odometer: Math.round(nn(f.odometer)), liters: nn(f.liters),
-          pricePerLiter: nn(f.pricePerLiter), fullTank: f.fullTank === true || !!Number(f.fullTank), station: ss(f.station), localPay: !!f.localPay,
+          pricePerLiter: nn(f.pricePerLiter), amount: nn(f.amount), fullTank: f.fullTank === true || !!Number(f.fullTank), station: ss(f.station), localPay: !!f.localPay,
           note: ss(f.note), by: ss(f.by),
         },
   trip: (t, cid) =>
@@ -184,6 +187,7 @@ function toV2(d) {
     out.prefs.lastBackup = ss(d.prefs.lastBackup);
     out.prefs.currentCarId = ss(d.prefs.currentCarId);
     out.prefs.myName = ss(d.prefs.myName) || '';
+    out.prefs.fuelMode = d.prefs.fuelMode === 'amount' ? 'amount' : 'liters';
   }
   return out;
 }
@@ -268,12 +272,13 @@ function monthlyKm(n = 6) {
   }
   return res;
 }
-function checkOdometer(date, km) {
+function checkOdometer(date, km, exceptId = null) {
   let before = null;
   let after = null;
-  const all = [...ofCar('readings'), ...ofCar('fuel'), ...ofCar('records').filter((r) => r.odometer != null)];
+  const all = [...ofCar('readings'), ...ofCar('fuel'), ...ofCar('records').filter((r) => r.odometer != null)].filter((x) => x.id !== exceptId);
   for (const x of all) {
-    if (x.date <= date && (!before || x.odometer > before.odometer)) before = x;
+    // 같은 날 기록끼리는 순서를 알 수 없으므로 비교하지 않습니다.
+    if (x.date < date && (!before || x.odometer > before.odometer)) before = x;
     if (x.date > date && (!after || x.odometer < after.odometer)) after = x;
   }
   if (before && km < before.odometer)
@@ -283,7 +288,8 @@ function checkOdometer(date, km) {
   return '';
 }
 
-const fuelCost = (f) => (f.pricePerLiter ? f.liters * f.pricePerLiter : 0);
+// 금액으로 넣은 주유는 결제 금액 그대로, 리터로 넣은 주유는 리터 × 단가
+const fuelCost = (f) => (f.amount ? f.amount : f.pricePerLiter ? f.liters * f.pricePerLiter : 0);
 // 연비 = (이번 가득 주유 주행거리 − 직전 가득 주유 주행거리) ÷ 그 사이 넣은 기름 전체(부분 주유 포함)
 function fuelStats() {
   const f = ofCar('fuel').sort(byDateKm);
@@ -326,6 +332,16 @@ function itemStatus(it, cur, p, v) {
   const remindKm = v?.remindKm ?? 500;
   const t = today();
   let kmLeft = null, dueKm = null, daysLeft = null, dueDate = null, projDate = null, used = 0;
+  if (it.dueDate) {
+    // 만기일형: 정해진 날짜까지 남은 날
+    dueDate = it.dueDate;
+    daysLeft = daysBetween(t, dueDate);
+    const span = it.intervalMonths ? daysBetween(addMonths(dueDate, -it.intervalMonths), dueDate) : 365;
+    used = Math.max(0, Math.min(1.2, 1 - daysLeft / span));
+    const overdue = daysLeft < 0;
+    const soon = !overdue && daysLeft <= remindDays;
+    return { state: overdue ? 'overdue' : soon ? 'soon' : 'ok', kmLeft, dueKm, daysLeft, dueDate, projDate, next: dueDate, used };
+  }
   if (it.intervalKm && it.lastKm != null) {
     dueKm = it.lastKm + it.intervalKm;
     kmLeft = dueKm - cur;
@@ -347,6 +363,11 @@ function itemStatus(it, cur, p, v) {
       (projDate != null && daysBetween(t, projDate) <= remindDays)); // 현재 주행 페이스로 곧 도래
   const next = [dueDate, projDate].filter(Boolean).sort()[0] || null;
   return { state: overdue ? 'overdue' : soon ? 'soon' : 'ok', kmLeft, dueKm, daysLeft, dueDate, projDate, next, used };
+}
+function nextDue(it, doneDate) {
+  if (!it.intervalMonths) return it.dueDate;
+  const base = it.dueDate && Math.abs(daysBetween(doneDate, it.dueDate)) <= 31 ? it.dueDate : doneDate;
+  return addMonths(base, it.intervalMonths);
 }
 const STATE_ORDER = { overdue: 0, soon: 1, ok: 2, none: 3 };
 function sortedItems(cid = carId()) {
@@ -460,6 +481,7 @@ function itemDetail(s) {
 }
 function itemSub(it, s) {
   if (s.state === 'none') return '마지막 정비를 입력하면 알림이 시작됩니다.';
+  if (it.dueDate) return `만기 ${fmtD(it.dueDate)}${it.intervalMonths ? ` · ${it.intervalMonths}개월마다` : ''}`;
   const parts = [];
   if (s.dueKm != null) parts.push(`${fmtKm(s.dueKm)} km`);
   if (s.dueDate) parts.push(fmtD(s.dueDate));
@@ -469,6 +491,7 @@ function itemSub(it, s) {
 }
 function intervalText(it) {
   const p = [];
+  if (it.dueDate) return `만기일 ${fmtD(it.dueDate)}`;
   if (it.intervalKm) p.push(`${fmtKm(it.intervalKm)} km마다`);
   if (it.intervalMonths) p.push(`${it.intervalMonths}개월마다`);
   return p.join(' · ');
@@ -476,7 +499,7 @@ function intervalText(it) {
 function itemRow(it, s, withAction = true) {
   const pct = Math.min(100, Math.round(s.used * 100));
   return `<li>
-    <div class="grow click-row" data-action="edit-item" data-id="${esc(it.id)}">
+    <div class="grow click-row" role="button" tabindex="0" data-action="edit-item" data-id="${esc(it.id)}">
       <div class="title">${esc(it.name)} <span class="badge ${s.state}">${STATE_LABEL[s.state]}</span></div>
       <div class="meta">${s.state === 'none' ? esc(intervalText(it)) : `<b class="num">${itemDetail(s)}</b> · ${itemSub(it, s)}`}</div>
       ${s.state !== 'none' ? `<div class="bar ${s.state}"><i style="width:${pct}%"></i></div>` : ''}
@@ -602,9 +625,9 @@ function viewMaintenance() {
         records.length
           ? `<ul class="list">${records
               .map(
-                (r) => `<li><div class="grow"><div class="title">${esc(r.name)}</div><div class="meta num">${fmtD(r.date)}${r.odometer != null ? ` · ${fmtKm(r.odometer)} km` : ''}${
+                (r) => `<li><div class="grow click-row" role="button" tabindex="0" data-action="edit-record" data-id="${esc(r.id)}" aria-label="${esc(r.name)} 기록 고치기"><div class="title">${esc(r.name)}</div><div class="meta num">${fmtD(r.date)}${r.odometer != null ? ` · ${fmtKm(r.odometer)} km` : ''}${
                   r.note ? ` · ${esc(r.note)}` : ''
-                }${byTag(r)}</div></div><div class="right num">${r.cost ? fmtWon(r.cost) : ''}</div>${delBtn('del-record', r.id, `${r.name} 기록 삭제`)}</li>`
+                }${byTag(r)}</div></div><div class="right num">${r.cost ? fmtWon(r.cost) : ''}</div></li>`
               )
               .join('')}</ul>`
           : empty('아직 정비 기록이 없습니다', '정비를 기록하면 해당 항목의 주기가 자동으로 새로 시작됩니다.')
@@ -682,9 +705,9 @@ function viewMileage() {
           ? `<ul class="list">${readings
               .map((r) => {
                 const prev = prevOf.get(r.id);
-                return `<li><div class="grow"><div class="title num">${fmtKm(r.odometer)} km</div><div class="meta num">${fmtD(r.date)}${prev ? ` · 이전 대비 +${fmtKm(r.odometer - prev.odometer)} km` : ''}${
+                return `<li><div class="grow click-row" role="button" tabindex="0" data-action="edit-reading" data-id="${esc(r.id)}" aria-label="${fmtD(r.date)} 주행거리 기록 고치기"><div class="title num">${fmtKm(r.odometer)} km</div><div class="meta num">${fmtD(r.date)}${prev ? ` · 이전 대비 +${fmtKm(r.odometer - prev.odometer)} km` : ''}${
                   r.note ? ` · ${esc(r.note)}` : ''
-                }${byTag(r)}</div></div>${delBtn('del-reading', r.id, `${fmtD(r.date)} 기록 삭제`)}</li>`;
+                }${byTag(r)}</div></div></li>`;
               })
               .join('')}</ul>`
           : empty('아직 기록이 없습니다', '계기판 숫자를 그대로 적어 주세요.', '<button class="btn primary" data-action="add-reading">첫 기록 추가</button>')
@@ -716,14 +739,14 @@ function viewFuel() {
           ? `<ul class="list">${rows
               .map((f) => {
                 const e = fs.eco.get(f.id);
-                return `<li><div class="grow">
+                return `<li><div class="grow click-row" role="button" tabindex="0" data-action="edit-fuel" data-id="${esc(f.id)}" aria-label="${fmtD(f.date)} 주유 기록 고치기">
                   <div class="title num">${fmt1(f.liters)} L${f.pricePerLiter ? ` · ${fmtKm(f.pricePerLiter)}원/L` : ''} ${f.fullTank ? '<span class="badge none">가득</span>' : ''} ${
                   f.localPay ? '<span class="badge accent">지역화폐</span>' : ''
                 }</div>
                   <div class="meta num">${fmtD(f.date)} · ${fmtKm(f.odometer)} km${f.station ? ` · ${esc(f.station)}` : ''}${f.note ? ` · ${esc(f.note)}` : ''}${byTag(f)}</div>
                 </div>
-                <div class="right num"><div>${f.pricePerLiter ? fmtWon(fuelCost(f)) : ''}</div><div class="small muted">${e ? `${fmt1(e)} km/L` : ''}</div></div>
-                ${delBtn('del-fuel', f.id, `${fmtD(f.date)} 주유 기록 삭제`)}</li>`;
+                <div class="right num"><div>${fuelCost(f) ? fmtWon(fuelCost(f)) : ''}</div><div class="small muted">${e ? `${fmt1(e)} km/L` : ''}</div></div>
+                </li>`;
               })
               .join('')}</ul>`
           : empty('아직 주유 기록이 없습니다', '가득 주유를 두 번 기록하면 실제 연비가 나옵니다.', '<button class="btn primary" data-action="add-fuel">첫 주유 기록</button>')
@@ -787,7 +810,7 @@ function viewTrips() {
           ? `<ul class="list">${trips
               .map(
                 (t) => `<li><svg class="route" viewBox="0 0 64 44" aria-hidden="true"><path d="${routePath(t.points, 64, 44)}"/></svg>
-                <div class="grow click-row" data-action="view-trip" data-id="${esc(t.id)}"><div class="title num">${fmt1(t.distanceKm)} km</div>
+                <div class="grow click-row" role="button" tabindex="0" data-action="view-trip" data-id="${esc(t.id)}"><div class="title num">${fmt1(t.distanceKm)} km</div>
                 <div class="meta num">${fmtTime(t.startedAt)} · ${durText(Date.parse(t.endedAt) - Date.parse(t.startedAt))}${byTag(t)}</div></div>
                 ${delBtn('del-trip', t.id, '주행 기록 삭제')}</li>`
               )
@@ -951,6 +974,9 @@ function confirmBox(title, desc, label, run) {
   });
 }
 
+// 수정 화면의 버튼: 삭제 · 취소 · 저장
+const editActions = (isEdit, saveLabel = '저장') =>
+  `${isEdit ? '<button type="submit" class="btn danger" value="delete">삭제</button><span class="spacer"></span>' : ''}<button type="button" class="btn" data-close>취소</button><button type="submit" class="btn primary" value="save">${saveLabel}</button>`;
 const field = (label, input, hint = '') => `<label class="field"><span>${label}</span>${input}${hint ? `<small>${hint}</small>` : ''}</label>`;
 const inputNum = (name, value, ph = '', mode = 'numeric') =>
   `<input name="${name}" type="text" inputmode="${mode}" autocomplete="off" value="${esc(value ?? '')}" placeholder="${esc(ph)}">`;
@@ -1057,61 +1083,110 @@ function formVehicle(id) {
 }
 
 /* ───────────── 양식: 주행거리 ───────────── */
-function formReading() {
+function formReading(id) {
+  const r = id ? state.readings.find((x) => x.id === id) : null;
   const cur = currentKm();
   openModal({
-    title: '주행거리 기록',
-    desc: '몇 주에 한 번 기록하면 평균 주행과 정비 예상 시기가 정확해집니다.',
-    body: `${carNote()}<div class="grid2">${field('날짜', inputDate('date'))}${field('주행거리 (km)', inputNum('odometer', '', fmtKm(cur)), `현재 ${fmtKm(cur)} km`)}</div>
-      ${field('메모 (선택)', inputText('note', '', '출퇴근 주간 후'))}`,
-    onSubmit: async (fd) => {
+    title: r ? '주행거리 기록 고치기' : '주행거리 기록',
+    desc: r ? '' : '몇 주에 한 번 기록하면 평균 주행과 정비 예상 시기가 정확해집니다.',
+    body: `${r ? '' : carNote()}<div class="grid2">${field('날짜', inputDate('date', r?.date))}${field('주행거리 (km)', inputNum('odometer', r?.odometer ?? '', fmtKm(cur)), r ? '' : `현재 ${fmtKm(cur)} km`)}</div>
+      ${field('메모 (선택)', inputText('note', r?.note, '출퇴근 주간 후'))}`,
+    actions: editActions(!!r),
+    onSubmit: async (fd, which) => {
+      if (which === 'delete') return actions['del-reading'](r.id);
       const date = fd.get('date');
       const km = num(fd.get('odometer'));
       if (!date) return '기록한 날짜를 선택해 주세요.';
       if (km == null || Number.isNaN(km) || km < 0) return '주행거리를 km 단위로 입력해 주세요.';
-      const bad = checkOdometer(date, Math.round(km));
+      const bad = checkOdometer(date, Math.round(km), r?.id);
       if (bad) return bad;
-      state.readings.push({ id: uid(), carId: carId(), date, odometer: Math.round(km), note: fd.get('note').trim() || null, by: me() });
-      await commit(`주행거리를 저장했습니다: ${fmtKm(km)} km.`);
+      const data = { date, odometer: Math.round(km), note: fd.get('note').trim() || null };
+      if (r) {
+        Object.assign(r, data);
+        await commit('주행거리 기록을 고쳤습니다.');
+      } else {
+        state.readings.push({ id: uid(), carId: carId(), ...data, by: me() });
+        await commit(`주행거리를 저장했습니다: ${fmtKm(km)} km.`);
+      }
     },
   });
 }
 
 /* ───────────── 양식: 정비 항목 ───────────── */
+// type: cycle = 주행거리·기간 주기, due = 정해진 만기일(보험·세금·검사)
 const PRESETS = [
-  { name: '엔진오일 & 필터', km: 10000, mo: 12 },
+  { name: '엔진오일 & 필터', km: 10000, mo: 12, hint: '시내 위주·짧은 거리 주행이 많으면 7,500km도 권장됩니다.' },
   { name: '타이어 위치 교환', km: 10000, mo: null },
-  { name: '에어클리너', km: 15000, mo: 12 },
   { name: '에어컨 필터', km: 10000, mo: 6 },
+  { name: '에어클리너', km: 15000, mo: 12 },
   { name: '브레이크 오일', km: 40000, mo: 24 },
-  { name: '정기검사', km: null, mo: 24 },
+  { name: '냉각수', km: 40000, mo: 24, hint: '장수명 냉각수는 처음 10년/20만km. 차량 설명서를 확인하세요.' },
+  { name: '와이퍼', km: null, mo: 12 },
+  { name: '배터리', km: null, mo: 36 },
+  { name: '타이어 교체', km: 50000, mo: 60 },
+  { name: '미션오일', km: 60000, mo: null },
+  { name: '정기검사', type: 'due', mo: 24, hint: '자동차등록증이나 검사 안내문의 ‘검사 유효기간 만료일’을 넣으세요. 만료일 앞뒤 31일 안에 받으면 다음 만료일은 기존 만료일 + 2년입니다.' },
+  { name: '자동차보험', type: 'due', mo: 12, hint: '보험 증권의 만기일을 넣으세요.' },
+  { name: '자동차세', type: 'due', mo: 6, hint: '6월·12월에 냅니다. 1월에 1년치를 미리 내면(연납) 할인됩니다.' },
 ];
 function formItem(id) {
   const it = id ? state.items.find((x) => x.id === id) : null;
   const used = new Set(ofCar('items').map((x) => x.name));
+  let type = it?.dueDate ? 'due' : 'cycle';
+  const cur = currentKm();
   openModal({
     title: it ? '정비 항목 수정' : '정비 항목 추가',
-    desc: '주기는 주행거리와 기간 중 먼저 도래하는 쪽으로 알려 드립니다.',
+    desc: '',
     body: `${it ? '' : carNote()}
       ${!it ? `<div class="chips-pick">${PRESETS.filter((p) => !used.has(p.name)).map((p) => `<button type="button" class="chip" data-preset="${esc(p.name)}">${esc(p.name)}</button>`).join('')}</div>` : ''}
       ${field('항목 이름 *', inputText('name', it?.name, '엔진오일 & 필터', 'maxlength="40"'))}
-      <div class="grid2">${field('주기 (km)', inputNum('intervalKm', it?.intervalKm ?? '', '10000'), '기간만 관리하면 비워 두세요')}
-      ${field('주기 (개월)', inputNum('intervalMonths', it?.intervalMonths ?? '', '12'), '12 = 1년')}</div>
-      <div class="grid2">${field('마지막 정비 주행거리', inputNum('lastKm', it?.lastKm ?? '', fmtKm(currentKm())), `현재 ${fmtKm(currentKm())} km`)}
-      ${field('마지막 정비 날짜', `<input name="lastDate" type="date" value="${esc(it?.lastDate ?? '')}" max="${today()}">`)}</div>
+      <div class="seg" role="group" aria-label="알림 방식">
+        <button type="button" class="chip" data-type="cycle">주행거리·기간마다</button>
+        <button type="button" class="chip" data-type="due">정해진 만기일</button>
+      </div>
+      <div class="small muted" id="presetHint"></div>
+      <div id="cycleBox" class="stack">
+        <div class="grid2">${field('주기 (km)', inputNum('intervalKm', it?.intervalKm ?? '', '10000'), '기간만 관리하면 비워 두세요')}
+        ${field('주기 (개월)', inputNum('intervalMonths', it?.dueDate ? '' : it?.intervalMonths ?? '', '12'), '먼저 닿는 쪽으로 알려 드립니다')}</div>
+        <div class="grid2">${field('마지막 정비 주행거리', inputNum('lastKm', it?.lastKm ?? '', fmtKm(cur)), `현재 ${fmtKm(cur)} km`)}
+        ${field('마지막 정비 날짜', `<input name="lastDate" type="date" value="${esc(it?.lastDate ?? '')}" max="${today()}">`)}</div>
+        <div class="small muted">마지막으로 한 때를 모르면 비워 두세요. 다음에 ‘완료’를 기록하면 그때부터 셉니다.</div>
+      </div>
+      <div id="dueBox" class="stack">
+        <div class="grid2">${field('다음 만기일 *', `<input name="dueDate" type="date" value="${esc(it?.dueDate ?? '')}">`)}
+        ${field('반복 (개월)', inputNum('dueMonths', it?.dueDate ? it?.intervalMonths ?? '' : '', '12'), '완료하면 이만큼 뒤로 넘어갑니다')}</div>
+      </div>
       ${field('메모 (선택)', inputText('note', it?.note, '5W-30, 동네 정비소'))}`,
     actions: `${it ? '<button type="submit" class="btn danger" value="delete">항목 삭제</button><span class="spacer"></span>' : ''}<button type="button" class="btn" data-close>취소</button><button type="submit" class="btn primary" value="save">항목 저장</button>`,
     onOpen: (b) => {
+      const f = modalForm.elements;
+      const hint = $('#presetHint', b);
+      const setType = (t) => {
+        type = t;
+        $('#cycleBox', b).hidden = t !== 'cycle';
+        $('#dueBox', b).hidden = t !== 'due';
+        b.querySelectorAll('[data-type]').forEach((c) => {
+          c.classList.toggle('on', c.dataset.type === t);
+          c.setAttribute('aria-pressed', c.dataset.type === t);
+        });
+      };
+      setType(type);
+      b.querySelectorAll('[data-type]').forEach((c) => c.addEventListener('click', () => setType(c.dataset.type)));
       b.querySelectorAll('[data-preset]').forEach((chip) =>
         chip.addEventListener('click', () => {
           const p = PRESETS.find((x) => x.name === chip.dataset.preset);
-          const f = modalForm.elements;
           f.name.value = p.name;
-          f.intervalKm.value = p.km ?? '';
-          f.intervalMonths.value = p.mo ?? '';
-          if (!f.lastKm.value) f.lastKm.value = currentKm();
-          if (!f.lastDate.value) f.lastDate.value = today();
-          b.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === chip));
+          setType(p.type || 'cycle');
+          if (p.type === 'due') {
+            f.dueMonths.value = p.mo ?? '';
+            f.dueDate.focus();
+          } else {
+            f.intervalKm.value = p.km ?? '';
+            f.intervalMonths.value = p.mo ?? '';
+          }
+          // 마지막 정비일은 일부러 비워 둡니다(오늘로 채우면 기한이 지난 항목도 ‘정상’으로 보이기 때문).
+          hint.textContent = p.hint || '';
+          b.querySelectorAll('[data-preset]').forEach((c) => c.classList.toggle('on', c === chip));
         })
       );
     },
@@ -1124,22 +1199,32 @@ function formItem(id) {
         return;
       }
       const name = fd.get('name').trim();
-      const intervalKm = num(fd.get('intervalKm'));
-      const intervalMonths = num(fd.get('intervalMonths'));
-      const lastKm = num(fd.get('lastKm'));
-      const lastDate = fd.get('lastDate') || null;
       if (!name) return '항목 이름을 입력해 주세요.';
-      if ([intervalKm, intervalMonths, lastKm].some((x) => Number.isNaN(x))) return '숫자만 입력해 주세요.';
-      if (!(intervalKm > 0) && !(intervalMonths > 0)) return 'km 주기, 개월 주기 중 하나 이상을 입력해 주세요.';
-      if (lastKm != null && lastKm < 0) return '마지막 정비 주행거리는 0보다 작을 수 없습니다.';
-      const data = {
-        name,
-        intervalKm: intervalKm > 0 ? Math.round(intervalKm) : null,
-        intervalMonths: intervalMonths > 0 ? Math.round(intervalMonths) : null,
-        lastKm: lastKm != null ? Math.round(lastKm) : null,
-        lastDate,
-        note: fd.get('note').trim() || null,
-      };
+      let data;
+      if (type === 'due') {
+        const dueDate = fd.get('dueDate') || null;
+        const months = num(fd.get('dueMonths'));
+        if (!dueDate) return '다음 만기일을 선택해 주세요.';
+        if (Number.isNaN(months) || (months != null && months < 0)) return '반복 개월은 숫자로 입력해 주세요.';
+        data = { name, dueDate, intervalMonths: months > 0 ? Math.round(months) : null, intervalKm: null, lastKm: it?.lastKm ?? null, lastDate: it?.lastDate ?? null };
+      } else {
+        const intervalKm = num(fd.get('intervalKm'));
+        const intervalMonths = num(fd.get('intervalMonths'));
+        const lastKm = num(fd.get('lastKm'));
+        const lastDate = fd.get('lastDate') || null;
+        if ([intervalKm, intervalMonths, lastKm].some((x) => Number.isNaN(x))) return '숫자만 입력해 주세요.';
+        if (!(intervalKm > 0) && !(intervalMonths > 0)) return 'km 주기, 개월 주기 중 하나 이상을 입력해 주세요.';
+        if (lastKm != null && lastKm < 0) return '마지막 정비 주행거리는 0보다 작을 수 없습니다.';
+        data = {
+          name,
+          dueDate: null,
+          intervalKm: intervalKm > 0 ? Math.round(intervalKm) : null,
+          intervalMonths: intervalMonths > 0 ? Math.round(intervalMonths) : null,
+          lastKm: lastKm != null ? Math.round(lastKm) : null,
+          lastDate,
+        };
+      }
+      data.note = fd.get('note').trim() || null;
       if (it) {
         Object.assign(it, data);
         await commit('정비 항목을 저장했습니다.');
@@ -1152,19 +1237,37 @@ function formItem(id) {
 }
 
 /* ───────────── 양식: 정비 완료 기록 ───────────── */
-function formRecord(itemId) {
+// 정비 기록을 고치거나 지운 뒤, 그 항목의 ‘마지막 정비’를 기록에 맞춰 다시 정합니다.
+// before = 고치기 전 기록. 항목의 마지막 정비가 그 기록이었다면 남은 기록 중 가장 최근 것으로 되돌립니다.
+function rollItem(itemId, before = null) {
+  const item = state.items.find((x) => x.id === itemId);
+  if (!item || item.dueDate) return;
+  const recs = state.records.filter((r) => r.itemId === itemId && r.odometer != null).sort(byDateKm);
+  const latest = recs[recs.length - 1];
+  const wasCurrent = before && item.lastDate === before.date && item.lastKm === before.odometer;
+  if (wasCurrent) {
+    if (latest) Object.assign(item, { lastDate: latest.date, lastKm: latest.odometer });
+    else if (before.prevLastDate || before.prevLastKm != null) Object.assign(item, { lastDate: before.prevLastDate, lastKm: before.prevLastKm });
+  } else if (latest && (!item.lastDate || latest.date >= item.lastDate)) {
+    Object.assign(item, { lastDate: latest.date, lastKm: latest.odometer });
+  }
+}
+function formRecord(itemId, id) {
+  const rec = id ? state.records.find((x) => x.id === id) : null;
   const items = ofCar('items');
+  const selId = rec ? rec.itemId : itemId;
   openModal({
-    title: '정비 완료 기록',
-    desc: '정비 항목을 고르면 그 항목의 주기가 새로 시작됩니다.',
-    body: `${carNote()}
+    title: rec ? '정비 기록 고치기' : '정비 완료 기록',
+    desc: rec ? '' : '정비 항목을 고르면 그 항목의 주기가 새로 시작됩니다.',
+    body: `${rec ? '' : carNote()}
       ${field('정비 항목', `<select name="itemId"><option value="">기타 / 단발성 작업</option>${items
-        .map((i) => `<option value="${esc(i.id)}" ${i.id === itemId ? 'selected' : ''}>${esc(i.name)}</option>`)
+        .map((i) => `<option value="${esc(i.id)}" ${i.id === selId ? 'selected' : ''}>${esc(i.name)}</option>`)
         .join('')}</select>`)}
-      <div id="nameWrap">${field('작업 내용', inputText('name', '', '와이퍼 블레이드', 'maxlength="40"'))}</div>
-      <div class="grid2">${field('날짜', inputDate('date'))}${field('주행거리 (km)', inputNum('odometer', currentKm()))}</div>
-      ${field('비용 (원, 선택)', inputNum('cost', '', '65000'))}
-      ${field('메모 (선택)', inputText('note', '', '영수증은 글로브박스에'))}`,
+      <div id="nameWrap">${field('작업 내용', inputText('name', rec && !rec.itemId ? rec.name : '', '와이퍼 블레이드', 'maxlength="40"'))}</div>
+      <div class="grid2">${field('날짜', inputDate('date', rec?.date))}${field('주행거리 (km)', inputNum('odometer', rec ? rec.odometer ?? '' : currentKm()))}</div>
+      ${field('비용 (원, 선택)', inputNum('cost', rec?.cost ?? '', '65000'))}
+      ${field('메모 (선택)', inputText('note', rec?.note, '영수증은 글로브박스에'))}`,
+    actions: editActions(!!rec),
     onOpen: (b) => {
       const sel = modalForm.elements.itemId;
       const wrap = $('#nameWrap', b);
@@ -1172,7 +1275,8 @@ function formRecord(itemId) {
       sel.addEventListener('change', syncName);
       syncName();
     },
-    onSubmit: async (fd) => {
+    onSubmit: async (fd, which) => {
+      if (which === 'delete') return actions['del-record'](rec.id);
       const iid = fd.get('itemId') || null;
       const item = iid ? state.items.find((x) => x.id === iid) : null;
       const name = item ? item.name : fd.get('name').trim();
@@ -1183,16 +1287,34 @@ function formRecord(itemId) {
       if (!date) return '날짜를 선택해 주세요.';
       if (km == null || Number.isNaN(km) || km < 0) return '정비 시점의 주행거리를 입력해 주세요.';
       if (Number.isNaN(cost) || (cost != null && cost < 0)) return '비용은 숫자로 입력해 주세요.';
-      const bad = checkOdometer(date, Math.round(km));
+      const bad = checkOdometer(date, Math.round(km), rec?.id);
       if (bad) return bad;
-      state.records.push({
-        id: uid(), carId: carId(), itemId: iid, name, date, odometer: Math.round(km), cost: cost ? Math.round(cost) : null, note: fd.get('note').trim() || null, by: me(),
-      });
-      if (item && (!item.lastDate || date >= item.lastDate)) {
+      const data = { itemId: iid, name, date, odometer: Math.round(km), cost: cost ? Math.round(cost) : null, note: fd.get('note').trim() || null };
+      if (rec) {
+        const before = { ...rec };
+        Object.assign(rec, data);
+        if (before.itemId) rollItem(before.itemId, before);
+        if (iid && iid !== before.itemId) rollItem(iid);
+        await commit('정비 기록을 고쳤습니다.');
+        return;
+      }
+      const newRec = { id: uid(), carId: carId(), ...data, by: me() };
+      state.records.push(newRec);
+      let msg = `기록했습니다: ${name}.`;
+      if (item && item.dueDate) {
+        const next = nextDue(item, date);
+        if (next !== item.dueDate) {
+          item.dueDate = next;
+          msg = `기록했습니다: ${name}. 다음 만기일은 ${fmtD(next)}입니다.`;
+        }
+      } else if (item && (!item.lastDate || date >= item.lastDate)) {
+        newRec.prevLastDate = item.lastDate;
+        newRec.prevLastKm = item.lastKm;
         item.lastDate = date;
         item.lastKm = Math.round(km);
+        msg = `기록했습니다: ${name}. 주기를 새로 시작합니다.`;
       }
-      await commit(item ? `기록했습니다: ${name}. 주기를 새로 시작합니다.` : `기록했습니다: ${name}.`);
+      await commit(msg);
     },
   });
 }
@@ -1244,32 +1366,63 @@ async function nearbyStations(lat, lng) {
     .filter((r) => r.name) // 지도에 이름이 없는 주유소는 고를 수 없으니 뺍니다
     .sort((a, b) => a.km - b.km);
 }
-function formFuel() {
+function formFuel(id) {
+  const fr = id ? state.fuel.find((x) => x.id === id) : null;
   const fs = fuelStats();
+  let mode = fr ? (fr.amount ? 'amount' : 'liters') : state.prefs.fuelMode === 'amount' ? 'amount' : 'liters';
+  const odoField = field('계기판 주행거리 (km) *', inputNum('odometer', fr?.odometer ?? '', `지난번 ${fmtKm(currentKm())}`).replace('<input ', '<input enterkeyhint="next" '));
   openModal({
-    title: '주유 기록',
-    desc: '리터와 리터당 단가만 있으면 됩니다. 총액은 자동으로 계산합니다.',
-    body: `${carNote()}
-      <div class="grid2">${field('날짜', inputDate('date'))}${field('계기판 주행거리 (km) *', inputNum('odometer', '', `지난번 ${fmtKm(currentKm())}`).replace('<input ', '<input enterkeyhint="next" '))}</div>
-      <div class="grid2">${field('주유량 (L) *', inputNum('liters', '', '40.5', 'decimal').replace('<input ', '<input enterkeyhint="next" '))}${field('리터당 단가 (원)', inputNum('pricePerLiter', fs.lastPrice ?? '', '1650'))}</div>
+    title: fr ? '주유 기록 고치기' : '주유 기록',
+    desc: '',
+    body: `${fr ? '' : carNote()}
+      <div class="seg" role="group" aria-label="입력 방식">
+        <button type="button" class="chip" data-mode="amount">금액으로 (예: 5만원)</button>
+        <button type="button" class="chip" data-mode="liters">리터로</button>
+      </div>
+      <div class="grid2">${field('날짜', inputDate('date', fr?.date))}${odoField}</div>
+      <div class="grid2">
+        <div id="litersWrap">${field('주유량 (L) *', inputNum('liters', fr && !fr.amount ? fr.liters : '', '40.5', 'decimal').replace('<input ', '<input enterkeyhint="next" '))}</div>
+        <div id="amountWrap">${field('결제 금액 (원) *', inputNum('amount', fr?.amount ?? '', '50000').replace('<input ', '<input enterkeyhint="next" '))}</div>
+        ${field('리터당 단가 (원)', inputNum('pricePerLiter', fr ? fr.pricePerLiter ?? '' : fs.lastPrice ?? '', '1650'))}
+      </div>
       <div class="small muted num" id="fuelTotal"></div>
-      <div><label class="check"><input type="checkbox" name="fullTank" checked> 가득 주유</label><div class="small muted">연비는 가득 주유와 가득 주유 사이에서 계산합니다.</div></div>
+      <div><label class="check"><input type="checkbox" name="fullTank" ${!fr || fr.fullTank ? 'checked' : ''}> 가득 주유</label><div class="small muted">연비는 가득 주유와 가득 주유 사이에서 계산합니다.</div></div>
       <div class="field"><span>주유소 (선택)</span>
-        <div style="display:flex;gap:6px">${inputText('station', '', 'GS칼텍스 천안점', 'style="flex:1"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
+        <div style="display:flex;gap:6px">${inputText('station', fr?.station, 'GS칼텍스 천안점', 'style="flex:1" aria-label="주유소 이름"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
         <div class="small muted" id="nearMsg"></div>
         <div class="station-list" id="nearList"></div>
       </div>
-      <label class="check"><input type="checkbox" name="localPay"> 지역화폐로 결제</label>
-      ${field('메모 (선택)', inputText('note', '', '고속도로, 셀프'))}`,
+      <label class="check"><input type="checkbox" name="localPay" ${fr?.localPay ? 'checked' : ''}> 지역화폐로 결제</label>
+      ${field('메모 (선택)', inputText('note', fr?.note, '고속도로, 셀프'))}`,
+    actions: editActions(!!fr),
     onOpen: (b) => {
       const f = modalForm.elements;
-      setTimeout(() => f.odometer.focus(), 50); // 주유소에서 바로 계기판 숫자부터 입력
+      if (!fr) setTimeout(() => f.odometer.focus(), 50); // 주유소에서 바로 계기판 숫자부터 입력
       const total = $('#fuelTotal', b);
       const upd = () => {
-        const l = num(f.liters.value), p = num(f.pricePerLiter.value);
-        total.textContent = l > 0 && p > 0 ? `총액 ${fmtWon(l * p)}` : '';
+        const p = num(f.pricePerLiter.value);
+        if (mode === 'amount') {
+          const a = num(f.amount.value);
+          total.textContent = a > 0 && p > 0 ? `약 ${(Math.round((a / p) * 100) / 100).toFixed(2)} L` : a > 0 ? '단가를 넣으면 리터를 계산합니다.' : '';
+        } else {
+          const l = num(f.liters.value);
+          total.textContent = l > 0 && p > 0 ? `총액 ${fmtWon(l * p)}` : '';
+        }
       };
+      const setMode = (m) => {
+        mode = m;
+        $('#litersWrap', b).hidden = m !== 'liters';
+        $('#amountWrap', b).hidden = m !== 'amount';
+        b.querySelectorAll('[data-mode]').forEach((c) => {
+          c.classList.toggle('on', c.dataset.mode === m);
+          c.setAttribute('aria-pressed', c.dataset.mode === m);
+        });
+        upd();
+      };
+      b.querySelectorAll('[data-mode]').forEach((c) => c.addEventListener('click', () => setMode(c.dataset.mode)));
+      setMode(mode);
       f.liters.addEventListener('input', upd);
+      f.amount.addEventListener('input', upd);
       f.pricePerLiter.addEventListener('input', upd);
       f.station.addEventListener('change', () => {
         if (findLocalPay(f.station.value)) f.localPay.checked = true;
@@ -1311,31 +1464,43 @@ function formFuel() {
         );
       });
     },
-    onSubmit: async (fd) => {
+    onSubmit: async (fd, which) => {
+      if (which === 'delete') return actions['del-fuel'](fr.id);
       const date = fd.get('date');
       const km = num(fd.get('odometer'));
-      const liters = num(fd.get('liters'));
       const price = num(fd.get('pricePerLiter'));
+      let liters = num(fd.get('liters'));
+      let amount = null;
       if (!date) return '주유한 날짜를 선택해 주세요.';
       if (km == null || Number.isNaN(km) || km < 0) return '계기판의 주행거리를 km 단위로 입력해 주세요.';
-      if (!(liters > 0)) return '주유한 리터 수를 입력해 주세요.';
       if (Number.isNaN(price) || (price != null && price < 0)) return '단가는 숫자로 입력해 주세요.';
-      const bad = checkOdometer(date, Math.round(km));
+      if (mode === 'amount') {
+        amount = num(fd.get('amount'));
+        if (!(amount > 0)) return '결제한 금액을 원 단위로 입력해 주세요.';
+        if (!(price > 0)) return '금액으로 넣을 때는 리터당 단가가 필요합니다. 주유기 화면의 단가를 넣어 주세요.';
+        liters = amount / price;
+      } else if (!(liters > 0)) return '주유한 리터 수를 입력해 주세요.';
+      const bad = checkOdometer(date, Math.round(km), fr?.id);
       if (bad) return bad;
-      const fid = uid();
-      state.fuel.push({
-        id: fid,
-        carId: carId(),
+      const data = {
         date,
         odometer: Math.round(km),
         liters: Math.round(liters * 100) / 100,
         pricePerLiter: price > 0 ? Math.round(price) : null,
+        amount: amount ? Math.round(amount) : null,
         fullTank: fd.get('fullTank') === 'on',
         station: fd.get('station').trim() || null,
         localPay: fd.get('localPay') === 'on',
         note: fd.get('note').trim() || null,
-        by: me(),
-      });
+      };
+      if (!fr) state.prefs.fuelMode = mode; // 다음에도 같은 방식으로
+      if (fr) {
+        Object.assign(fr, data);
+        await commit('주유 기록을 고쳤습니다.');
+        return;
+      }
+      const fid = uid();
+      state.fuel.push({ id: fid, carId: carId(), ...data, by: me() });
       const eco = fuelStats().eco.get(fid);
       await commit(eco ? `주유를 저장했습니다. 이번 연비 ${fmt1(eco)} km/L` : '주유를 저장했습니다.');
     },
@@ -2031,6 +2196,9 @@ const actions = {
   'add-reading': () => formReading(),
   'add-item': () => formItem(),
   'edit-item': (id) => formItem(id),
+  'edit-reading': (id) => formReading(id),
+  'edit-record': (id) => formRecord(null, id),
+  'edit-fuel': (id) => formFuel(id),
   'add-record': (id) => formRecord(id),
   'add-fuel': () => formFuel(),
   localpay: formLocalPay,
@@ -2046,7 +2214,11 @@ const actions = {
   },
   'del-record': (id) => {
     const r = state.records.find((x) => x.id === id);
-    confirmDelete('records', id, `정비 기록 삭제: ${r.name}`, `${fmtD(r.date)}의 “${r.name}” 기록이 삭제됩니다. 이미 새로 시작된 주기는 그대로 유지됩니다.`, '정비 기록을 삭제했습니다.');
+    confirmBox(`정비 기록 삭제: ${r.name}`, `${fmtD(r.date)}의 “${r.name}” 기록이 삭제됩니다. 이 기록으로 새로 시작된 주기는 그 전 기록 기준으로 돌아갑니다.`, '삭제', async () => {
+      state.records = state.records.filter((x) => x.id !== id);
+      if (r.itemId) rollItem(r.itemId, r);
+      await commit('정비 기록을 삭제했습니다.');
+    });
   },
   'del-fuel': (id) => {
     const f = state.fuel.find((x) => x.id === id);
@@ -2063,6 +2235,12 @@ document.addEventListener('click', (e) => {
   if (el && actions[el.dataset.action]) {
     e.preventDefault();
     actions[el.dataset.action](el.dataset.id, el);
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role="button"][data-action]')) {
+    e.preventDefault();
+    e.target.click();
   }
 });
 $('#settingsBtn').addEventListener('click', formSettings);
@@ -2127,6 +2305,13 @@ function watchUpdates() {
       if (document.visibilityState === 'visible') reg.update().catch(() => {});
     });
   }).catch(() => {});
+}
+
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const kb = () => document.documentElement.style.setProperty('--kb', Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) + 'px');
+  vv.addEventListener('resize', kb);
+  vv.addEventListener('scroll', kb);
 }
 
 /* ───────────── 시작 ───────────── */

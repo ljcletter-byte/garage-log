@@ -294,3 +294,28 @@ input, select, textarea, .field input, .field select, .field textarea { font-siz
 /* 키보드로 움직일 때 지금 위치가 보이도록 */
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .field input:focus-visible, .field select:focus-visible, .field textarea:focus-visible { outline: none; }
+
+[hidden] { display: none !important; }
+/* 두 가지 중 하나 고르기 (주유 입력 방식, 정비 알림 방식) */
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.seg .chip { border-radius: 12px; text-align: center; justify-content: center; font-weight: 600; }
+
+/* 휴대폰: 입력 화면을 아래에서 올라오는 시트로. 키보드가 올라오면 그 위로 올라갑니다(--kb). */
+@media (max-width: 600px) {
+  dialog {
+    margin: auto 0 var(--kb, 0px); width: 100%; max-width: 100%;
+    border-radius: 20px 20px 0 0;
+    max-height: calc(100dvh - var(--kb, 0px) - 24px);
+  }
+  dialog form {
+    max-height: calc(100dvh - var(--kb, 0px) - 24px);
+    padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  }
+  dialog form::before {
+    content: ""; display: block; width: 40px; height: 4px; border-radius: 4px;
+    background: var(--line); margin: -8px auto 10px;
+  }
+  .modal-actions { flex-wrap: nowrap; }
+  .modal-actions .btn.primary { flex: 1; }
+  .modal-actions:has(.spacer) .btn.primary { flex: 1 1 auto; }
+}
