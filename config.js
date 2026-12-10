@@ -13,5 +13,5 @@
 window.GARAGE_CONFIG = {
   supabaseUrl: 'https://kuuqgcofpzkoxxxswyfi.supabase.co',
   supabaseAnonKey: 'sb_publishable_nFMe6RpUnhWz3DINidaMqg_-UAJnovg',
-  kakaoJsKey: '',
+  kakaoJsKey: 'f409ff90d7c6853ebc94aa80e3a3a14a',
 };

@@ -1934,7 +1934,9 @@ function formFuel(id) {
           try {
             msg.textContent = '주변 주유소를 찾는 중…';
             const kakao = await loadKakao();
-            const rows = await kakaoStations(kakao, lat, lng);
+            // LPG 차는 충전소만, 그 밖의 차는 LPG 충전소를 뺌
+            const isLpg = (r) => /LPG|엘피지|가스충전|충전소/i.test(r.name);
+            const rows = (await kakaoStations(kakao, lat, lng)).filter((r) => (car()?.fuelType === 'LPG' ? isLpg(r) : !isLpg(r)));
             if (!rows.length) return (msg.textContent = '2km 안에서 주유소를 찾지 못했습니다. 이름을 직접 입력해 주세요.');
             msg.textContent = `주변 ${rows.length}곳 · 지도의 핀이나 아래 목록에서 고르세요`;
             mapBox.hidden = false;
