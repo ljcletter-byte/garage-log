@@ -57,7 +57,7 @@ Deno.serve(async (req) => {
   const radius = Math.min(5000, Math.max(500, Number(body.radius) || 3000));
 
   const [x, y] = proj4(WGS84, KATEC, [lng, lat]);
-  const url = `https://www.opinet.co.kr/api/aroundAll.do?code=${encodeURIComponent(key)}&out=json&x=${x.toFixed(1)}&y=${y.toFixed(1)}&radius=${radius}&prodcd=${prodcd}&sort=2`;
+  const url = `https://www.opinet.co.kr/api/aroundAll.do?certkey=${encodeURIComponent(key)}&out=json&x=${x.toFixed(1)}&y=${y.toFixed(1)}&radius=${radius}&prodcd=${prodcd}&sort=2`;
   let data: any;
   try {
     const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
@@ -74,7 +74,7 @@ Deno.serve(async (req) => {
     return {
       id: String(o.UNI_ID),
       name: String(o.OS_NM),
-      brand: BRANDS[o.POLL_DIV_CD] ?? String(o.POLL_DIV_CD ?? ''),
+      brand: BRANDS[o.POLL_DIV_CD ?? o.POLL_DIV_CO] ?? String(o.POLL_DIV_CD ?? o.POLL_DIV_CO ?? ''),
       price: Number(o.PRICE),
       km: Number(o.DISTANCE) / 1000,
       lat: Number(slat.toFixed(6)),
