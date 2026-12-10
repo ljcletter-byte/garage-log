@@ -121,5 +121,5 @@ PWA는 **https 주소**에서만 설치되고 오프라인으로 동작합니다
 ## 주유소 오늘 가격 (선택, 오피넷)
 주변 찾기에서 주유소마다 오늘 가격을 보여 주고, 고르면 단가를 자동으로 넣습니다. 가족 공유에 로그인한 상태에서만 동작합니다.
 1. 오피넷(opinet.co.kr)에서 무료 유가정보 API 인증키를 받습니다.
-2. Supabase 대시보드 → **Edge Functions** → **Deploy a new function** → **Via Editor** → 이름 `opinet` → `supabase/functions/opinet/index.ts` 내용을 붙여 넣고 **Deploy**. (Verify JWT는 켜 둔 채로)
+2. Supabase 대시보드 → **Edge Functions** → **Deploy a new function** → **Via Editor** → 이름 `opinet` → `supabase/functions/opinet/index.ts` 내용을 붙여 넣고 **Deploy**. (배포 후 함수 설정의 Verify JWT는 끄기: 로그인 확인은 함수 안에서 함)
 3. **Edge Functions → Secrets**에서 이름 `OPINET_KEY`, 값에 오피넷 인증키를 넣고 저장합니다. 인증키는 앱 파일(config.js)에 넣지 마세요.

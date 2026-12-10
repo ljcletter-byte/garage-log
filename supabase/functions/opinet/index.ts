@@ -1,7 +1,7 @@
 // 차계부: 주변 주유소 오늘 가격 (오피넷 유가정보 API 중계)
 // Supabase 대시보드 → Edge Functions → 새 함수 이름 "opinet" → 이 파일 내용을 붙여 넣고 Deploy.
 // 오피넷 인증키는 Edge Functions → Secrets 에 OPINET_KEY 로 넣습니다(앱 파일에는 넣지 않음).
-// 로그인한 가족만 쓸 수 있도록 "Verify JWT"는 켜 둔 채로 둡니다.
+// 로그인 확인은 함수 안에서 합니다. 함수 설정의 "Verify JWT / Enforce JWT verification"은 꺼 주세요.
 import proj4 from 'npm:proj4@2.11.0';
 
 // 오피넷 좌표계(KATEC) ↔ GPS 좌표(WGS84)
@@ -28,6 +28,21 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
   const key = Deno.env.get('OPINET_KEY');
   if (!key) return json({ error: 'OPINET_KEY 가 설정되지 않았습니다.' }, 500);
+
+  // 로그인한 사람만: 요청에 담긴 로그인 토큰을 Supabase Auth에 직접 확인합니다
+  // (새 방식의 API 키에서도 동작하도록, 대시보드의 JWT 검사 대신 여기서 확인)
+  const auth = req.headers.get('authorization') ?? '';
+  const apikey = req.headers.get('apikey') ?? '';
+  if (!auth.startsWith('Bearer ') || !apikey) return json({ error: 'login required' }, 401);
+  try {
+    const who = await fetch(`${Deno.env.get('SUPABASE_URL')}/auth/v1/user`, {
+      headers: { apikey, Authorization: auth },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!who.ok) return json({ error: 'login required' }, 401);
+  } catch {
+    return json({ error: 'auth check failed' }, 503);
+  }
 
   let body: { lat?: number; lng?: number; fuel?: string; radius?: number };
   try {
