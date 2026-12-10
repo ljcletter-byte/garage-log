@@ -60,25 +60,42 @@ function openDb() {
     dbPromise = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        // iOS 등에서 연결이 끊기면 다음 사용 때 새로 엽니다.
+        db.onclose = () => (dbPromise = null);
+        db.onversionchange = () => { db.close(); dbPromise = null; };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error);
+      };
     });
   }
   return dbPromise;
 }
-async function dbGet(key) {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
+// 연결이 끊긴 상태에서 실패하면 한 번 새로 열어 다시 시도합니다.
+async function withDb(fn) {
+  try {
+    return await fn(await openDb());
+  } catch (err) {
+    if (err && err.name === 'QuotaExceededError') throw err;
+    dbPromise = null;
+    return fn(await openDb());
+  }
+}
+function dbGet(key) {
+  return withDb((db) => new Promise((resolve, reject) => {
     const r = db.transaction(STORE).objectStore(STORE).get(key);
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
-  });
+  }));
 }
 // 같은 앱을 탭 두 개로 열어 두었을 때 서로의 저장을 덮어쓰지 않도록, 저장할 때마다 다른 탭에 알립니다.
 const tabChannel = 'BroadcastChannel' in globalThis ? new BroadcastChannel('garage-log') : null;
-async function dbPut(values) {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
+function dbPut(values) {
+  return withDb((db) => new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite');
     for (const [k, v] of Object.entries(values)) tx.objectStore(STORE).put(v, k);
     tx.oncomplete = () => {
@@ -87,7 +104,7 @@ async function dbPut(values) {
     };
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
-  });
+  }));
 }
 
 // 기록 종류 ↔ state 안의 목록 이름
@@ -110,7 +127,7 @@ const emptyState = () => ({
   fuel: [],
   trips: [],
   // prefs는 이 기기에만 해당하고 동기화하지 않습니다.
-  prefs: { lastBackup: null, currentCarId: null, myName: '', fuelMode: 'liters' },
+  prefs: { lastBackup: null, currentCarId: null, myName: '', fuelMode: null },
 });
 // ver = 기록별로 마지막으로 확인한 서버 버전(updated_at). 다른 휴대폰이 그사이 고쳤는지 알아내는 데 씁니다.
 const emptySync = () => ({ householdId: null, householdName: '', inviteCode: '', lastPull: null, lastSync: null, pending: {}, seq: 0, ver: {} });
@@ -153,6 +170,8 @@ const NORM = {
           cost: nn(r.cost), note: ss(r.note), by: ss(r.by),
           // 이 기록이 주기를 새로 시작하기 전의 마지막 정비(기록을 지우면 여기로 되돌림)
           prevLastDate: r.prevLastDate ? dd(r.prevLastDate) : null, prevLastKm: nn(r.prevLastKm),
+          // 만기일형 항목: 이 기록이 바꾼 만기일과 그 전 만기일(기록을 지우면 되돌림)
+          prevDueDate: r.prevDueDate ? dd(r.prevDueDate) : null, dueSet: r.dueSet ? dd(r.dueSet) : null,
         },
   fuel: (f, cid) =>
     !(nn(f.liters) > 0) || nn(f.odometer) == null
@@ -167,7 +186,7 @@ const NORM = {
       ? null
       : {
           id: ss(t.id) || uid(), carId: ss(t.carId) || cid, startedAt: String(t.startedAt), endedAt: String(t.endedAt || t.startedAt),
-          distanceKm: nn(t.distanceKm) ?? 0, points: t.points.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)), by: ss(t.by),
+          distanceKm: nn(t.distanceKm) ?? 0, points: t.points.filter((p) => p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)), by: ss(t.by),
         },
 };
 
@@ -187,7 +206,7 @@ function toV2(d) {
     out.prefs.lastBackup = ss(d.prefs.lastBackup);
     out.prefs.currentCarId = ss(d.prefs.currentCarId);
     out.prefs.myName = ss(d.prefs.myName) || '';
-    out.prefs.fuelMode = d.prefs.fuelMode === 'amount' ? 'amount' : 'liters';
+    out.prefs.fuelMode = ['amount', 'liters'].includes(d.prefs.fuelMode) ? d.prefs.fuelMode : null;
   }
   return out;
 }
@@ -219,10 +238,19 @@ async function commit(message) {
   if (sync.householdId) trackChanges();
   try {
     await dbPut({ state, sync });
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   } catch (err) {
     console.error(err);
-    toast('저장하지 못했습니다. 다시 시도해 주세요.');
+    const full = err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message)));
+    // 화면과 저장된 내용이 어긋나지 않도록, 마지막으로 저장된 상태로 되돌립니다.
+    try {
+      const saved = await dbGet('state');
+      if (saved) state = toV2(saved);
+      const s = await dbGet('sync');
+      if (s) sync = { ...emptySync(), ...s };
+      snapshot = flatten(state);
+    } catch (_) {}
+    render();
+    toast(full ? '휴대폰 저장 공간이 부족해 저장하지 못했습니다. 공간을 비우거나 설정에서 백업을 내보내 주세요.' : '저장하지 못했습니다. 다시 시도해 주세요.');
     return false;
   }
   render();
@@ -272,6 +300,30 @@ function monthlyKm(n = 6) {
   }
   return res;
 }
+// 막지는 않지만 잘못 넣었을 가능성이 큰 숫자: 한 번 더 저장을 누르면 그대로 저장합니다.
+let odoOkKey = '';
+function odoConfirm(date, km, exceptId = null) {
+  const all = [...ofCar('readings'), ...ofCar('fuel'), ...ofCar('records').filter((r) => r.odometer != null)].filter((x) => x.id !== exceptId);
+  let warn = '';
+  const sameDay = all.filter((x) => x.date === date);
+  const far = sameDay.find((x) => Math.abs(x.odometer - km) > 1000);
+  if (far) warn = `같은 날 기록(${fmtKm(far.odometer)} km)과 ${fmtKm(Math.abs(far.odometer - km))} km나 차이 납니다.`;
+  if (!warn) {
+    let before = null;
+    for (const x of all) if (x.date < date && (!before || x.odometer > before.odometer)) before = x;
+    if (before) {
+      const jump = km - before.odometer;
+      const days = Math.max(1, daysBetween(before.date, date));
+      if (jump > 2000 && jump / days > 800) warn = `${fmtD(before.date)} 기록(${fmtKm(before.odometer)} km)보다 ${fmtKm(jump)} km 늘었습니다.`;
+    } else if (car() && car().odometer && km < car().odometer - 5000 && !all.length)
+      warn = `차를 등록할 때 넣은 ${fmtKm(car().odometer)} km보다 훨씬 작습니다.`;
+  }
+  if (!warn) return '';
+  const key = `${date}|${km}`;
+  if (odoOkKey === key) return '';
+  odoOkKey = key;
+  return `${warn} 숫자를 확인해 주세요. 맞으면 저장을 한 번 더 누르세요.`;
+}
 function checkOdometer(date, km, exceptId = null) {
   let before = null;
   let after = null;
@@ -285,7 +337,7 @@ function checkOdometer(date, km, exceptId = null) {
     return `${fmtD(before.date)} 기록(${fmtKm(before.odometer)} km)보다 작습니다. 숫자나 날짜, 선택한 차를 확인해 주세요.`;
   if (after && km > after.odometer)
     return `${fmtD(after.date)} 기록(${fmtKm(after.odometer)} km)보다 큽니다. 숫자나 날짜, 선택한 차를 확인해 주세요.`;
-  return '';
+  return odoConfirm(date, km, exceptId);
 }
 
 // 금액으로 넣은 주유는 결제 금액 그대로, 리터로 넣은 주유는 리터 × 단가
@@ -366,8 +418,23 @@ function itemStatus(it, cur, p, v) {
 }
 function nextDue(it, doneDate) {
   if (!it.intervalMonths) return it.dueDate;
-  const base = it.dueDate && Math.abs(daysBetween(doneDate, it.dueDate)) <= 31 ? it.dueDate : doneDate;
+  if (!it.dueDate) return addMonths(doneDate, it.intervalMonths);
+  // 지난 주기에 한 일을 나중에 적은 경우: 만기일을 바꾸지 않음
+  if (doneDate <= addDays(addMonths(it.dueDate, -it.intervalMonths), 31)) return it.dueDate;
+  // 미리 했거나 제때 했으면 원래 만기일부터, 한참 늦게 했으면 한 날부터 다음 주기
+  const base = doneDate > addDays(it.dueDate, 31) ? doneDate : it.dueDate;
   return addMonths(base, it.intervalMonths);
+}
+// 만기일형 항목에 완료 기록을 반영. 만기일이 앞으로 갈 때만 바꾸고, 되돌릴 수 있게 기록에 적어 둡니다.
+function applyDue(item, r) {
+  r.prevDueDate = null;
+  r.dueSet = null;
+  const next = nextDue(item, r.date);
+  if (!next || (item.dueDate && next <= item.dueDate)) return null;
+  r.prevDueDate = item.dueDate;
+  r.dueSet = next;
+  item.dueDate = next;
+  return next;
 }
 const STATE_ORDER = { overdue: 0, soon: 1, ok: 2, none: 3 };
 function sortedItems(cid = carId()) {
@@ -733,7 +800,7 @@ function viewStats() {
       ${scope === 'all' && state.vehicles.length > 1 && d.total ? `<ul class="list">${sortedCars().map((v) => `<li><div class="grow"><div class="title">${esc(v.nickname)}</div></div><div class="right num">${fmtWon(d.perCar.get(v.id) || 0)}</div></li>`).join('')}</ul>` : ''}
       <div>
         <h3 style="margin:4px 0;font-size:15px">${esc(ft)} 단가 추이 <span class="small muted">최근 12개월</span></h3>
-        ${prices.length >= 2 ? valueChart(prices, (v) => `${fmtKm(v)}원`, '리터당 단가 추이') : empty('단가 기록이 부족합니다', '주유할 때 리터당 단가를 넣으면 추이가 그려집니다.')}
+        ${prices.length >= 2 ? valueChart(prices, (v) => `${fmtKm(v)}원`, '리터당 단가 추이') : empty('추이를 그리려면 날짜가 다른 주유 기록이 더 필요합니다', '같은 연료의 주유 기록이 서로 다른 날짜로 2번 이상 있으면 단가 추이가 그려집니다.')}
       </div>
       ${d.stations.length ? `<div><h3 style="margin:4px 0;font-size:15px">자주 간 주유소 평균 단가 <span class="small muted">${year}년</span></h3>
         <ul class="list">${d.stations.map((st) => `<li><div class="grow"><div class="title">${esc(st.name)}</div><div class="meta">${st.n}회</div></div><div class="right num">${fmtKm(st.sum / st.n)}원/L</div></li>`).join('')}</ul></div>` : ''}`;
@@ -758,10 +825,12 @@ function exportCalendar() {
     for (const { it, s } of sortedItems(v.id)) {
       // 날짜 기한과 주행 페이스 예상일 중 먼저 오는 날
       let date = s.next || s.dueDate;
-      if (!date || s.state === 'none') continue;
-      const late = date <= today();
+      if (s.state === 'none') continue;
+      // 주행거리나 날짜로 이미 지났으면(예상일이 없거나 미래로 잡혀 있어도) 내일 일정으로 넣음
+      const late = s.state === 'overdue' || (!!date && date < today());
+      if (!date && !late) continue;
       if (late) date = addDays(today(), 1); // 이미 지난 일정은 내일로
-      const guess = !it.dueDate && !!s.projDate && s.next === s.projDate && s.projDate !== s.dueDate;
+      const guess = !late && !it.dueDate && !!s.projDate && s.next === s.projDate && s.projDate !== s.dueDate;
       const d = date.replaceAll('-', '');
       const end = addDays(date, 1).replaceAll('-', '');
       const desc = [late ? '기한이 지났습니다.' : '', itemDetail(s), guess ? '주행 페이스로 계산한 예상일입니다.' : '', '차계부 앱에서 내보냄'].filter(Boolean).join('\n');
@@ -773,7 +842,7 @@ function exportCalendar() {
         `DTEND;VALUE=DATE:${end}`,
         `SUMMARY:${icsText(`🔧 ${v.nickname} · ${it.name}${guess ? ' (예상)' : ''}`)}`,
         `DESCRIPTION:${icsText(desc)}`,
-        'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(it.name)}`, 'TRIGGER:-P7D', 'END:VALARM',
+        'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(it.name)}`, 'TRIGGER:-P6DT15H', 'END:VALARM',
         'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(it.name)}`, 'TRIGGER:-PT15H', 'END:VALARM',
         'END:VEVENT'
       );
@@ -980,10 +1049,14 @@ function viewFuel() {
 /* ───────────── 화면: 주행 ───────────── */
 function routePath(points, w, h, padPx = 6) {
   if (!points || points.length < 2) return '';
-  const lats = points.map((p) => p.lat);
-  const lngs = points.map((p) => p.lng);
-  const minLat = Math.min(...lats), maxLat = Math.max(...lats);
-  const minLng = Math.min(...lngs), maxLng = Math.max(...lngs);
+  // 아주 긴 경로에서도 멈추지 않도록 펼침(...) 대신 한 번씩 훑어 최소·최대를 구함
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  for (const p of points) {
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lng < minLng) minLng = p.lng;
+    if (p.lng > maxLng) maxLng = p.lng;
+  }
   const k = Math.cos((((minLat + maxLat) / 2) * Math.PI) / 180);
   const spanX = Math.max((maxLng - minLng) * k, 1e-6);
   const spanY = Math.max(maxLat - minLat, 1e-6);
@@ -1043,7 +1116,27 @@ function viewTrips() {
 }
 
 /* ───────────── 주행 기록기 (GPS) ───────────── */
-const rec = { active: false, carId: null, startedAt: null, points: [], watchId: null, timer: null, acc: null, status: '', wake: null };
+const rec = { active: false, carId: null, startedAt: null, points: [], watchId: null, timer: null, acc: null, status: '', wake: null, savedAt: 0 };
+// 기록 중인 경로를 틈틈이 저장해 두어, 휴대폰이 앱을 꺼도 다음에 열 때 살릴 수 있게 합니다.
+function saveTripDraft() {
+  if (!rec.active) return;
+  rec.savedAt = Date.now();
+  dbPut({ tripDraft: { carId: rec.carId, startedAt: rec.startedAt, points: rec.points, at: new Date().toISOString() } }).catch(() => {});
+}
+async function recoverTripDraft() {
+  let d = null;
+  try { d = await dbGet('tripDraft'); } catch (_) { return; }
+  if (!d) return;
+  await dbPut({ tripDraft: null }).catch(() => {});
+  const points = Array.isArray(d.points) ? d.points.filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lng)) : [];
+  const km = trackKm(points);
+  if (points.length < 2 || km < 0.05 || !carById(d.carId)) return;
+  const distanceKm = Number(km.toFixed(2));
+  state.trips.push({ id: uid(), carId: d.carId, startedAt: d.startedAt, endedAt: d.at || d.startedAt, distanceKm, points, by: me() });
+  await commit(`앱이 닫혀 저장되지 않았던 경로(${fmt1(distanceKm)} km)를 저장했습니다.`);
+}
+document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && saveTripDraft());
+window.addEventListener('pagehide', saveTripDraft);
 function haversineKm(a, b) {
   const R = 6371;
   const dLat = ((b.lat - a.lat) * Math.PI) / 180;
@@ -1079,7 +1172,7 @@ function startTrip() {
     render();
     return;
   }
-  Object.assign(rec, { active: true, carId: carId(), startedAt: new Date().toISOString(), points: [], acc: null, status: '' });
+  Object.assign(rec, { active: true, carId: carId(), startedAt: new Date().toISOString(), points: [], acc: null, status: '', savedAt: 0 });
   rec.watchId = navigator.geolocation.watchPosition(
     (pos) => {
       const c = pos.coords;
@@ -1088,10 +1181,13 @@ function startTrip() {
       if (c.accuracy <= 50) {
         const pt = { lat: Number(c.latitude.toFixed(6)), lng: Number(c.longitude.toFixed(6)), t: Date.now() };
         const last = rec.points[rec.points.length - 1];
+        const m = last ? haversineKm(last, pt) * 1000 : 0;
+        const tooFast = last && m / Math.max(1, (pt.t - last.t) / 1000) > 70; // 시속 250km 넘는 튐은 GPS 오류로 봄
         // 정지 중 GPS 흔들림을 거리로 세지 않도록, 일정 거리 이상 움직였을 때만 지점을 추가
-        if (!last || haversineKm(last, pt) * 1000 >= Math.max(12, c.accuracy * 0.6)) rec.points.push(pt);
+        if (!last || (!tooFast && m >= Math.max(12, c.accuracy * 0.6))) rec.points.push(pt);
       }
       updateRecUI();
+      if (Date.now() - rec.savedAt > 15000) saveTripDraft();
     },
     (err) => {
       if (err.code === err.PERMISSION_DENIED) {
@@ -1115,6 +1211,7 @@ async function stopTrip(saveIt = true) {
   try { await rec.wake?.release(); } catch (_) {}
   const { points, startedAt, carId: cid } = rec;
   Object.assign(rec, { active: false, carId: null, watchId: null, timer: null, wake: null, points: [], acc: null });
+  await dbPut({ tripDraft: null }).catch(() => {});
   if (!saveIt) {
     render();
     return;
@@ -1145,6 +1242,7 @@ function openModal({ title, desc = '', body = '', actions, onSubmit, onOpen }) {
   $('#modalDesc').textContent = desc;
   $('#modalBody').innerHTML = body;
   $('#modalError').textContent = '';
+  odoOkKey = '';
   $('#modalActions').innerHTML =
     actions ?? '<button type="button" class="btn" data-close>취소</button><button type="submit" class="btn primary">저장</button>';
   modalSubmit = onSubmit || null;
@@ -1161,7 +1259,9 @@ modalForm.addEventListener('submit', async (e) => {
   try {
     const err = await fn(new FormData(modalForm), btn?.value);
     if (err) {
-      $('#modalError').textContent = err;
+      const box = $('#modalError');
+      box.textContent = err;
+      box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       return;
     }
     if (modalSubmit !== fn) return; // 확인 창 등 다른 대화상자로 바뀐 경우 닫지 않음
@@ -1175,6 +1275,12 @@ modal.addEventListener('click', (e) => {
   if (e.target.closest('[data-close]')) modal.close();
   else if (e.target === modal) modal.close(); // 바깥 클릭
 });
+// 입력을 고치기 시작하면 이전 오류 문구를 지웁니다.
+modalForm.addEventListener('input', () => {
+  const box = $('#modalError');
+  if (box.textContent) box.textContent = '';
+});
+$('#modalError').setAttribute('role', 'alert');
 let needRender = false;
 modal.addEventListener('close', () => {
   modalSubmit = null;
@@ -1232,11 +1338,11 @@ function formVehicle(id) {
   const fuels = ['휘발유', '경유', 'LPG', '하이브리드', '전기'];
   openModal({
     title: v ? '차 정보' : '차 등록하기',
-    desc: v ? '여기서 주행거리를 바꿔도 주행거리 기록이 추가되지는 않습니다.' : '기본 정보만 입력하세요. 나중에 모두 수정할 수 있습니다.',
+    desc: v ? '' : '기본 정보만 입력하세요. 나중에 모두 수정할 수 있습니다.',
     body: `
       ${field('별명 *', inputText('nickname', v?.nickname, state.vehicles.length ? '예: 아내 차' : '예: 출퇴근차', 'maxlength="30"'))}
       <div class="grid2">${field('제조사', inputText('make', v?.make, '현대'))}${field('모델', inputText('model', v?.model, '아반떼'))}</div>
-      <div class="grid2">${field('현재 주행거리 (km) *', inputNum('odometer', v ? v.odometer : '', '45200'), '지금 계기판 숫자')}
+      <div class="grid2">${v ? field('등록할 때 주행거리 (km) *', inputNum('odometer', v.odometer, '예: 45,200'), `지금은 <b>${fmtKm(currentKm(v.id))} km</b>(최근 기록 기준). 새 숫자는 주행거리 탭에서 기록하세요.`) : field('현재 주행거리 (km) *', inputNum('odometer', '', '예: 45,200'), '지금 계기판 숫자')}
       ${field('연료', `<select name="fuelType">${fuels.map((f) => `<option ${(v?.fuelType ?? '휘발유') === f ? 'selected' : ''}>${f}</option>`).join('')}</select>`)}</div>
       ${v ? `<div class="grid2">${field('미리 알림 (일)', inputNum('remindDays', v.remindDays ?? 30))}${field('미리 알림 (km)', inputNum('remindKm', v.remindKm ?? 500))}</div>
         <small class="muted" style="margin-top:-6px">남은 기간이나 거리가 이 기준 안으로 들어오면 ‘곧 할 때’로 표시합니다.</small>` : ''}
@@ -1367,15 +1473,15 @@ function formItem(id) {
       </div>
       <div class="small muted" id="presetHint"></div>
       <div id="cycleBox" class="stack">
-        <div class="grid2">${field('주기 (km)', inputNum('intervalKm', it?.intervalKm ?? '', '10000'), '기간만 관리하면 비워 두세요')}
-        ${field('주기 (개월)', inputNum('intervalMonths', it?.dueDate ? '' : it?.intervalMonths ?? '', '12'), '먼저 닿는 쪽으로 알려 드립니다')}</div>
+        <div class="grid2">${field('주기 (km)', inputNum('intervalKm', it?.intervalKm ?? '', '예: 10,000'), '기간만 관리하면 비워 두세요')}
+        ${field('주기 (개월)', inputNum('intervalMonths', it?.dueDate ? '' : it?.intervalMonths ?? '', '예: 12'), '먼저 닿는 쪽으로 알려 드립니다')}</div>
         <div class="grid2">${field('마지막 정비 주행거리', inputNum('lastKm', it?.lastKm ?? '', fmtKm(cur)), `현재 ${fmtKm(cur)} km`)}
         ${field('마지막 정비 날짜', `<input name="lastDate" type="date" value="${esc(it?.lastDate ?? '')}" max="${today()}">`)}</div>
         <div class="small muted">마지막으로 한 때를 모르면 비워 두세요. 다음에 ‘완료’를 기록하면 그때부터 셉니다.</div>
       </div>
       <div id="dueBox" class="stack">
         <div class="grid2">${field('다음 만기일 *', `<input name="dueDate" type="date" value="${esc(it?.dueDate ?? '')}">`)}
-        ${field('반복 (개월)', inputNum('dueMonths', it?.dueDate ? it?.intervalMonths ?? '' : '', '12'), '완료하면 이만큼 뒤로 넘어갑니다')}</div>
+        ${field('반복 (개월)', inputNum('dueMonths', it?.dueDate ? it?.intervalMonths ?? '' : '', '예: 12'), '완료하면 이만큼 뒤로 넘어갑니다')}</div>
       </div>
       ${field('메모 (선택)', inputText('note', it?.note, '5W-30, 동네 정비소'))}`,
     actions: `${it ? '<button type="submit" class="btn danger" value="delete">항목 삭제</button><span class="spacer"></span>' : ''}<button type="button" class="btn" data-close>취소</button><button type="submit" class="btn primary" value="save">항목 저장</button>`,
@@ -1462,13 +1568,19 @@ function formItem(id) {
 // before = 고치기 전 기록. 항목의 마지막 정비가 그 기록이었다면 남은 기록 중 가장 최근 것으로 되돌립니다.
 function rollItem(itemId, before = null) {
   const item = state.items.find((x) => x.id === itemId);
-  if (!item || item.dueDate) return;
+  if (!item) return;
+  if (item.dueDate) {
+    if (before && before.dueSet && item.dueDate === before.dueSet && before.prevDueDate) item.dueDate = before.prevDueDate;
+    return;
+  }
   const recs = state.records.filter((r) => r.itemId === itemId && r.odometer != null).sort(byDateKm);
   const latest = recs[recs.length - 1];
   const wasCurrent = before && item.lastDate === before.date && item.lastKm === before.odometer;
   if (wasCurrent) {
-    if (latest) Object.assign(item, { lastDate: latest.date, lastKm: latest.odometer });
-    else if (before.prevLastDate || before.prevLastKm != null) Object.assign(item, { lastDate: before.prevLastDate, lastKm: before.prevLastKm });
+    // 남은 기록 중 가장 최근 것과, 이 기록 전에 있던 값 중 더 나중 것으로 되돌림
+    const prev = before.prevLastDate || before.prevLastKm != null ? { date: before.prevLastDate, odometer: before.prevLastKm } : null;
+    const pick = latest && (!prev || !prev.date || latest.date >= prev.date) ? latest : prev;
+    if (pick) Object.assign(item, { lastDate: pick.date, lastKm: pick.odometer });
   } else if (latest && (!item.lastDate || latest.date >= item.lastDate)) {
     Object.assign(item, { lastDate: latest.date, lastKm: latest.odometer });
   }
@@ -1485,15 +1597,31 @@ function formRecord(itemId, id) {
         .map((i) => `<option value="${esc(i.id)}" ${i.id === selId ? 'selected' : ''}>${esc(i.name)}</option>`)
         .join('')}</select>`)}
       <div id="nameWrap">${field('작업 내용', inputText('name', rec && !rec.itemId ? rec.name : '', '와이퍼 블레이드', 'maxlength="40"'))}</div>
-      <div class="grid2">${field('날짜', inputDate('date', rec?.date))}${field('주행거리 (km)', inputNum('odometer', rec ? rec.odometer ?? '' : currentKm()))}</div>
-      ${field('비용 (원, 선택)', inputNum('cost', rec?.cost ?? '', '65000'))}
+      <div class="grid2">${field('날짜', inputDate('date', rec?.date))}<div id="kmWrap">${field('주행거리 (km)', inputNum('odometer', rec ? rec.odometer ?? '' : currentKm()))}</div></div>
+      <div class="small" id="dueNext" style="color:var(--accent);font-weight:600"></div>
+      ${field('비용 (원, 선택)', inputNum('cost', rec?.cost ?? '', '예: 65,000'))}
       ${field('메모 (선택)', inputText('note', rec?.note, '영수증은 글로브박스에'))}`,
     actions: editActions(!!rec),
     onOpen: (b) => {
       const sel = modalForm.elements.itemId;
       const wrap = $('#nameWrap', b);
-      const syncName = () => (wrap.hidden = !!sel.value);
+      const kmWrap = $('#kmWrap', b), dueNext = $('#dueNext', b);
+      const syncName = () => {
+        wrap.hidden = !!sel.value;
+        const it = state.items.find((x) => x.id === sel.value);
+        const dueType = !!(it && it.dueDate);
+        // 보험·세금·검사처럼 날짜만 중요한 항목은 주행거리를 묻지 않고, 다음 만기일을 미리 보여 줌
+        kmWrap.hidden = dueType;
+        if (!rec) $('#modalTitle').textContent = dueType ? `${it.name} 완료 기록` : '정비 완료 기록';
+        if (dueType) {
+          const d = modalForm.elements.date.value || today();
+          const cur = rec && rec.itemId === it.id && rec.dueSet && it.dueDate === rec.dueSet ? rec.prevDueDate || it.dueDate : it.dueDate;
+          const next = nextDue({ ...it, dueDate: cur }, d);
+          dueNext.textContent = next && next > cur ? `다음 만기: ${fmtD(next)} (지금 ${fmtD(cur)})` : `만기일은 ${fmtD(cur)} 그대로입니다 (이 날짜는 지난 주기의 기록입니다).`;
+        } else dueNext.textContent = '';
+      };
       sel.addEventListener('change', syncName);
+      modalForm.elements.date.addEventListener('change', syncName);
       syncName();
     },
     onSubmit: async (fd, which) => {
@@ -1502,20 +1630,30 @@ function formRecord(itemId, id) {
       const item = iid ? state.items.find((x) => x.id === iid) : null;
       const name = item ? item.name : fd.get('name').trim();
       const date = fd.get('date');
-      const km = num(fd.get('odometer'));
+      const dueType = !!(item && item.dueDate);
+      const km = dueType ? null : num(fd.get('odometer'));
       const cost = num(fd.get('cost'));
       if (!name) return '정비 항목을 고르거나 작업 내용을 입력해 주세요.';
       if (!date) return '날짜를 선택해 주세요.';
-      if (km == null || Number.isNaN(km) || km < 0) return '정비 시점의 주행거리를 입력해 주세요.';
+      if (!dueType && (km == null || Number.isNaN(km) || km < 0)) return '정비 시점의 주행거리를 입력해 주세요.';
       if (Number.isNaN(cost) || (cost != null && cost < 0)) return '비용은 숫자로 입력해 주세요.';
-      const bad = checkOdometer(date, Math.round(km), rec?.id);
-      if (bad) return bad;
-      const data = { itemId: iid, name, date, odometer: Math.round(km), cost: cost ? Math.round(cost) : null, note: fd.get('note').trim() || null };
+      if (km != null) {
+        const bad = checkOdometer(date, Math.round(km), rec?.id);
+        if (bad) return bad;
+      }
+      const data = { itemId: iid, name, date, odometer: km == null ? null : Math.round(km), cost: cost ? Math.round(cost) : null, note: fd.get('note').trim() || null };
       if (rec) {
         const before = { ...rec };
         Object.assign(rec, data);
         if (before.itemId) rollItem(before.itemId, before);
-        if (iid && iid !== before.itemId) rollItem(iid);
+        if (iid && iid !== before.itemId && item && !item.dueDate) {
+          // 다른 항목으로 옮긴 경우: 지울 때 되돌아갈 값도 옮겨 간 항목 기준으로
+          rec.prevLastDate = item.lastDate;
+          rec.prevLastKm = item.lastKm;
+          rollItem(iid);
+        }
+        if (item && item.dueDate) applyDue(item, rec);
+        else Object.assign(rec, { prevDueDate: null, dueSet: null });
         await commit('정비 기록을 고쳤습니다.');
         return;
       }
@@ -1523,11 +1661,8 @@ function formRecord(itemId, id) {
       state.records.push(newRec);
       let msg = `기록했습니다: ${name}.`;
       if (item && item.dueDate) {
-        const next = nextDue(item, date);
-        if (next !== item.dueDate) {
-          item.dueDate = next;
-          msg = `기록했습니다: ${name}. 다음 만기일은 ${fmtD(next)}입니다.`;
-        }
+        const next = applyDue(item, newRec);
+        msg = next ? `기록했습니다: ${name}. 다음 만기일은 ${fmtD(next)}입니다.` : `기록했습니다: ${name}. 만기일(${fmtD(item.dueDate)})은 그대로입니다.`;
       } else if (item && (!item.lastDate || date >= item.lastDate)) {
         newRec.prevLastDate = item.lastDate;
         newRec.prevLastKm = item.lastKm;
@@ -1610,8 +1745,8 @@ function pastStations() {
 function formFuel(id) {
   const fr = id ? state.fuel.find((x) => x.id === id) : null;
   const fs = fuelStats();
-  let mode = fr ? (fr.amount ? 'amount' : 'liters') : state.prefs.fuelMode === 'amount' ? 'amount' : 'liters';
-  const odoField = field('계기판 주행거리 (km) *', inputNum('odometer', fr?.odometer ?? '', `지난번 ${fmtKm(currentKm())}`).replace('<input ', '<input enterkeyhint="next" '));
+  let mode = fr ? (fr.amount ? 'amount' : 'liters') : state.prefs.fuelMode === 'liters' ? 'liters' : 'amount';
+  const odoField = field('계기판 주행거리 (km) *', inputNum('odometer', fr?.odometer ?? '', '계기판 숫자').replace('<input ', '<input enterkeyhint="next" '), `지난번 ${fmtKm(currentKm())} km`);
   openModal({
     title: fr ? '주유 기록 고치기' : '주유 기록',
     desc: '',
@@ -1628,9 +1763,9 @@ function formFuel(id) {
         <div class="station-list" id="nearList"></div>
       </div>
       <div class="grid2">
-        <div id="litersWrap">${field('주유량 (L) *', inputNum('liters', fr && !fr.amount ? fr.liters : '', '40.5', 'decimal').replace('<input ', '<input enterkeyhint="next" '))}</div>
-        <div id="amountWrap">${field('결제 금액 (원) *', inputNum('amount', fr?.amount ?? '', '50000').replace('<input ', '<input enterkeyhint="next" '))}</div>
-        ${field('리터당 단가 (원)', inputNum('pricePerLiter', fr ? fr.pricePerLiter ?? '' : fs.lastPrice ?? '', '1650'))}
+        <div id="litersWrap">${field('주유량 (L) *', inputNum('liters', fr && !fr.amount ? fr.liters : '', '예: 40.5', 'decimal').replace('<input ', '<input enterkeyhint="next" '))}</div>
+        <div id="amountWrap">${field('결제 금액 (원) *', inputNum('amount', fr?.amount ?? '', '예: 50,000').replace('<input ', '<input enterkeyhint="next" '))}</div>
+        ${field('리터당 단가 (원)<span id="priceReq"> *</span>', inputNum('pricePerLiter', fr ? fr.pricePerLiter ?? '' : fs.lastPrice ?? '', '예: 1,650'))}
       </div>
       <div class="small muted" id="priceHint"></div>
       <div class="fuel-calc num" id="fuelTotal"></div>
@@ -1676,6 +1811,7 @@ function formFuel(id) {
         mode = m;
         $('#litersWrap', b).hidden = m !== 'liters';
         $('#amountWrap', b).hidden = m !== 'amount';
+        $('#priceReq', b).hidden = m !== 'amount';
         b.querySelectorAll('[data-mode]').forEach((c) => {
           c.classList.toggle('on', c.dataset.mode === m);
           c.setAttribute('aria-pressed', c.dataset.mode === m);
@@ -1922,6 +2058,7 @@ function trackChanges() {
 let syncStatus = 'off'; // off | ok | syncing | pending | offline | error | login
 let syncError = '';
 let syncing = false;
+let tabReloadLater = false;
 let syncAgain = false;
 let syncTimer = null;
 const syncReady = () => configOk() && !!session && !!sync.householdId;
@@ -1980,6 +2117,10 @@ async function syncNow() {
   } finally {
     syncing = false;
     renderSyncDot();
+    if (tabReloadLater) {
+      tabReloadLater = false;
+      reloadFromDb().catch((err) => console.warn('tab sync', err));
+    }
     if (syncAgain) {
       syncAgain = false;
       scheduleSync(300);
@@ -1987,14 +2128,22 @@ async function syncNow() {
   }
 }
 // 고친 시각: 서버 기록에 함께 올린 _t(이 앱이 넣음). 없으면 서버 저장 시각.
-const editTime = (row) => Number(row.data?._t) || Date.parse(row.updated_at) || 0;
+// 휴대폰 시계가 크게 틀려도 늘 이기지 않도록, 고친 시각은 서버 저장 시각보다 10분 넘게 늦을 수 없게 합니다.
+const editTime = (row) => {
+  const srv = Date.parse(row.updated_at) || 0;
+  const t = Number(row.data?._t) || srv;
+  return srv ? Math.min(t, srv + 600000) : t;
+};
+// PostgREST 목록·필터 안에 넣을 값: 큰따옴표로 감싸고 \ 와 " 를 이스케이프
+const pq = (v) => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 async function pushPending() {
   const hh = encodeURIComponent(sync.householdId);
   const ids = Object.keys(sync.pending);
+  let lostEdits = 0;
   for (let i = 0; i < ids.length; i += 100) {
     const chunk = ids.slice(i, i + 100);
     // 올리기 전에 서버의 현재 내용을 보고, 그사이 다른 휴대폰이 고치거나 지운 기록인지 확인합니다.
-    const inList = encodeURIComponent(chunk.map((id) => `"${String(id).replace(/[^\w-]/g, '')}"`).join(','));
+    const inList = encodeURIComponent(chunk.map(pq).join(','));
     const server = await rest('GET', `/entries?select=id,kind,data,deleted,updated_at&household_id=eq.${hh}&id=in.(${inList})`);
     const srv = new Map((server || []).map((r) => [r.id, r]));
     const sent = {};
@@ -2010,6 +2159,7 @@ async function pushPending() {
       if (s && id in sync.ver && s.updated_at !== sync.ver[id]) {
         const theirsWins = s.deleted || (!mineDeleted && editTime(s) > (p.t || 0));
         if (theirsWins) {
+          if (!mineDeleted) lostEdits++;
           delete sync.pending[id];
           if (applyRemote(s, true)) localChanged = true;
           continue;
@@ -2035,6 +2185,7 @@ async function pushPending() {
       redraw();
     } else await dbPut({ sync });
   }
+  if (lostEdits) toast(`다른 휴대폰에서 같은 기록을 더 나중에 고쳐서, 이 휴대폰의 수정 ${lostEdits}건 대신 그 내용을 반영했습니다.`);
 }
 // 입력 중인 양식을 방해하지 않도록, 대화상자가 열려 있으면 닫힐 때 다시 그립니다.
 function redraw() {
@@ -2053,11 +2204,16 @@ async function pullRemote() {
   let maxTs = sync.lastPull;
   for (;;) {
     const filter = after
-      ? 'or=' + encodeURIComponent(`(updated_at.gt."${after.ts}",and(updated_at.eq."${after.ts}",id.gt."${after.id}"))`)
+      ? 'or=' + encodeURIComponent(`(updated_at.gt.${pq(after.ts)},and(updated_at.eq.${pq(after.ts)},id.gt.${pq(after.id)}))`)
       : 'updated_at=gte.' + encodeURIComponent(start);
     const rows = await rest('GET', `/entries?select=id,kind,data,deleted,updated_at&household_id=eq.${hh}&${filter}&order=updated_at.asc,id.asc&limit=500`);
     for (const row of rows) {
-      if (applyRemote(row)) changed = true;
+      // 잘못된 기록 하나 때문에 동기화 전체가 멈추지 않도록 그 기록만 건너뜁니다.
+      try {
+        if (applyRemote(row)) changed = true;
+      } catch (err) {
+        console.warn('skip row', row && row.id, err);
+      }
       if (!maxTs || row.updated_at > maxTs) maxTs = row.updated_at;
     }
     if (rows.length < 500) break;
@@ -2077,6 +2233,11 @@ function applyRemote(row, force = false) {
   const list = LIST_OF[row.kind];
   if (!list) return false;
   sync.ver[row.id] = row.updated_at;
+  // 같은 id가 다른 종류로 바뀌었으면 예전 목록에서 뺍니다.
+  for (const [, l] of KINDS) if (l !== list) {
+    const j = state[l].findIndex((o) => o.id === row.id);
+    if (j >= 0) state[l].splice(j, 1);
+  }
   const idx = state[list].findIndex((o) => o.id === row.id);
   if (row.deleted) {
     if (idx < 0) return false;
@@ -2145,13 +2306,32 @@ function formShare() {
       desc: '처음이면 ‘가입하기’, 이미 가입했으면 ‘로그인’을 누르세요. 가족은 각자 자기 이메일로 가입합니다.',
       body: `${field('이메일', `<input name="email" type="email" autocomplete="username" placeholder="me@example.com" value="${esc(lastEmail)}">`)}
         ${field('비밀번호', `<input name="password" type="password" autocomplete="current-password" minlength="6" placeholder="6자 이상">`, '이 앱 전용으로 새로 정해 주세요. 휴대폰의 비밀번호 저장 기능을 쓰면 편합니다.')}
-        <p class="small muted" style="margin:0">비밀번호를 잊으면 다른 이메일로 새로 가입한 뒤 같은 초대 코드로 다시 참여하면 됩니다. 기록은 클라우드에 그대로 있습니다.</p>`,
+        <label class="check"><input type="checkbox" id="showPw"> 비밀번호 보이기</label>
+        <p class="small muted" style="margin:0">비밀번호를 잊었으면 이메일을 넣고 <button type="submit" class="linklike" value="reset">비밀번호 다시 정하기</button>를 누르세요. 메일로 받은 링크를 이 휴대폰에서 열면 새 비밀번호를 정할 수 있습니다.</p>`,
       actions: `<button type="button" class="btn" data-close>취소</button><button type="submit" class="btn" value="signup">가입하기</button><button type="submit" class="btn primary" value="login">로그인</button>`,
+      onOpen: (b) => {
+        const pw = modalForm.elements.password;
+        $('#showPw', b).addEventListener('change', (e) => (pw.type = e.target.checked ? 'text' : 'password'));
+        // 가입할 때는 휴대폰이 새 비밀번호를 제안·저장하도록
+        b.closest('form').querySelectorAll('[value=signup],[value=login]').forEach((btn) =>
+          btn.addEventListener('pointerdown', () => pw.setAttribute('autocomplete', btn.value === 'signup' ? 'new-password' : 'current-password'))
+        );
+      },
       onSubmit: async (fd, which) => {
         const email = String(fd.get('email') || '').trim();
         const password = String(fd.get('password') || '');
         lastEmail = email;
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return '이메일 주소를 확인해 주세요.';
+        if (which === 'reset') {
+          try {
+            await authCall('/recover?redirect_to=' + encodeURIComponent(location.origin + location.pathname), { email });
+            return `${email}로 비밀번호 재설정 메일을 보냈습니다. 메일의 링크를 이 휴대폰에서 눌러 주세요. 메일이 안 보이면 스팸함도 확인해 주세요.`;
+          } catch (e) {
+            if (e instanceof TypeError) return '인터넷 연결을 확인해 주세요.';
+            if (e.status === 429) return '메일을 너무 자주 요청했습니다. 한 시간쯤 뒤에 다시 시도해 주세요.';
+            return `메일을 보내지 못했습니다: ${e.message}`;
+          }
+        }
         if (password.length < 6) return '비밀번호는 6자 이상으로 입력해 주세요.';
         try {
           let j;
@@ -2238,13 +2418,14 @@ function formShare() {
         <div class="small muted">초대 코드</div>
         <div class="invite num">${esc(sync.inviteCode)}</div>
         <div class="small muted">가족이 앱 → 가족 공유 → 로그인 → <b>참여하기</b>에서 이 코드를 넣으면 됩니다.</div>
-        <div class="btn-row" style="justify-content:center;margin-top:8px"><button type="button" class="btn small" id="shareCode">코드 보내기</button></div>
+        <div class="btn-row" style="justify-content:center;margin-top:8px"><button type="button" class="btn small" id="shareCode">코드 보내기</button><button type="button" class="btn small" id="rotateCode" hidden>코드 바꾸기</button></div>
       </div>
       <div class="stack" style="gap:6px">
         <div><span class="sync-dot ${st}"></span><b>${STATUS_TEXT[st]}</b></div>
         <div class="small muted">${sync.lastSync ? `마지막 동기화 ${fmtTime(sync.lastSync)}` : '아직 동기화하지 않았습니다.'}${pend ? ` · 올릴 기록 ${pend}건` : ''}</div>
         ${st === 'error' ? `<div class="small" style="color:var(--bad)">${esc(syncError)}</div>` : ''}
         <div class="small muted" id="memberCount"></div>
+        <ul class="list" id="memberList"></ul>
       </div>
       ${nameField}
       <small class="muted">앱을 열 때와 기록할 때마다, 그리고 열어 둔 동안 30초마다 자동으로 동기화합니다. 인터넷이 없을 때 기록한 것은 연결되면 올라갑니다.</small>`,
@@ -2260,11 +2441,75 @@ function formShare() {
           }
         } catch (_) {}
       });
+      const hid = sync.householdId;
+      const countEl = $('#memberCount', b), listEl = $('#memberList', b), rot = $('#rotateCode', b);
+      // 다른 가족이 초대 코드를 바꿨으면 새 코드로 맞춤. 가족에서 빠졌으면 알려 줌
       try {
-        const m = await rest('GET', `/members?select=user_id&household_id=eq.${encodeURIComponent(sync.householdId)}`);
-        const el = $('#memberCount', b);
-        if (el) el.textContent = `가족 ${m.length}명이 함께 쓰고 있습니다.`;
+        const hs = await rest('GET', `/households?select=id,name,invite_code&id=eq.${encodeURIComponent(hid)}`);
+        if (Array.isArray(hs) && !hs.length) {
+          if (countEl) countEl.innerHTML = '<span style="color:var(--bad)">이 계정은 더 이상 이 가족의 구성원이 아닙니다. ‘이 기기 공유 끄기’를 누른 뒤 새 초대 코드로 다시 참여해 주세요.</span>';
+          return;
+        }
+        if (hs && hs[0] && hs[0].invite_code !== sync.inviteCode) {
+          sync.inviteCode = hs[0].invite_code;
+          await dbPut({ sync });
+          const inv = $('.invite', b);
+          if (inv) inv.textContent = sync.inviteCode;
+        }
       } catch (_) {}
+      const drawMembers = async () => {
+        let mem = null, canManage = false;
+        try {
+          mem = await rest('POST', '/rpc/household_members', { h: hid });
+          canManage = !!(await rest('POST', '/rpc/can_manage', { h: hid }));
+        } catch (_) {
+          // 서버에 새 기능(SQL)이 아직 없으면 인원수만 표시
+          try {
+            const m = await rest('GET', `/members?select=user_id&household_id=eq.${encodeURIComponent(hid)}`);
+            if (countEl) countEl.textContent = `가족 ${m.length}명이 함께 쓰고 있습니다.`;
+          } catch (_) {}
+          return;
+        }
+        if (!countEl) return;
+        countEl.textContent = `가족 ${mem.length}명이 함께 쓰고 있습니다.`;
+        rot.hidden = !canManage;
+        listEl.innerHTML = mem
+          .map((m) => {
+            const mine = m.user_id === session.user.id;
+            return `<li><div class="grow"><div class="title">${esc(m.email || '(이메일 없음)')}</div><div class="meta">${mine ? '나 · ' : ''}${m.is_creator ? '가족을 만든 사람 · ' : ''}${fmtD(String(m.joined_at).slice(0, 10))} 참여</div></div>${
+              canManage && !mine ? `<button type="button" class="btn small danger" data-kick="${esc(m.user_id)}" data-email="${esc(m.email || '')}">내보내기</button>` : ''
+            }</li>`;
+          })
+          .join('');
+        listEl.querySelectorAll('[data-kick]').forEach((btn) =>
+          btn.addEventListener('click', () =>
+            confirmBox(`${btn.dataset.email || '이 사람'}을(를) 가족에서 내보낼까요?`, '그 계정은 더 이상 가족 기록을 보거나 고칠 수 없습니다. 그 휴대폰에 이미 있는 기록은 남습니다. 초대 코드를 아는 사람이면 다시 들어올 수 있으니, 코드도 함께 바꾸는 것이 좋습니다.', '내보내기', async () => {
+              try {
+                await rest('POST', '/rpc/remove_member', { h: hid, u: btn.dataset.kick });
+                toast('가족에서 내보냈습니다.');
+              } catch (e) {
+                toast(`내보내지 못했습니다: ${e.message}`);
+              }
+              formShare();
+            })
+          )
+        );
+      };
+      drawMembers();
+      rot.addEventListener('click', () =>
+        confirmBox('초대 코드를 바꿀까요?', '예전 코드로는 더 이상 참여할 수 없습니다. 이미 참여한 가족은 그대로 함께 씁니다. 코드가 다른 사람에게 알려졌을 때 쓰세요.', '코드 바꾸기', async () => {
+          try {
+            let code = await rest('POST', '/rpc/rotate_invite', { h: hid });
+            if (Array.isArray(code)) code = code[0];
+            sync.inviteCode = String(code);
+            await dbPut({ sync });
+            toast('초대 코드를 바꿨습니다.');
+          } catch (e) {
+            toast(`바꾸지 못했습니다: ${e.message}`);
+          }
+          formShare();
+        })
+      );
     },
     onSubmit: async (fd, which) => {
       const name = String(fd.get('myName') || '').trim();
@@ -2278,9 +2523,13 @@ function formShare() {
         return false;
       }
       if (which === 'leave') {
+        // 아직 올리지 못한 수정이 있으면 먼저 올려 봅니다.
+        if (Object.keys(sync.pending).length) await syncNow();
+        const left = Object.keys(sync.pending).length;
         confirmBox(
           '이 기기에서 가족 공유를 끌까요?',
-          '이 기기의 기록은 그대로 남지만 더 이상 동기화되지 않습니다. 가족의 휴대폰과 클라우드의 기록은 지워지지 않습니다. 나중에 같은 초대 코드로 다시 참여할 수 있습니다.',
+          (left ? `⚠ 아직 가족에게 보내지 못한 수정이 ${left}건 있습니다. 지금 끄면 이 수정은 가족 휴대폰에 전해지지 않을 수 있습니다. 인터넷이 연결된 곳에서 '지금 동기화'를 먼저 눌러 주세요.\n\n` : '') +
+            '이 기기의 기록은 그대로 남지만 더 이상 동기화되지 않습니다. 가족의 휴대폰과 클라우드의 기록은 지워지지 않습니다. 나중에 같은 초대 코드로 다시 참여할 수 있습니다.',
           '공유 끄기',
           async () => {
             await leaveHousehold();
@@ -2397,7 +2646,7 @@ function askRestore(text) {
         if (i >= 0) {
           if (!sync.householdId) state[list][i] = o;
         }
-        else state[list].push(o);
+        else if (!(sync.householdId && o.id in sync.ver)) state[list].push(o); // 가족이 지운 기록은 되살리지 않음
       }
     }
     if (!car()) state.prefs.currentCarId = next.vehicles[0]?.id ?? null;
@@ -2533,9 +2782,22 @@ setInterval(() => {
 }, 30000);
 
 // 다른 탭이 저장하면 이 탭도 저장된 내용을 다시 읽습니다(묵은 내용으로 덮어쓰지 않도록).
+async function reloadFromDb() {
+  const [saved, savedSync] = await Promise.all([dbGet('state'), dbGet('sync')]);
+  if (saved) state = toV2(saved);
+  sync = savedSync && savedSync.householdId ? { ...emptySync(), ...savedSync } : emptySync();
+  ensureCar();
+  snapshot = flatten(state);
+  redraw();
+}
 if (tabChannel) {
   tabChannel.onmessage = async (e) => {
     const keys = e.data?.keys || [];
+    // 이 탭이 동기화하는 중이면 끝난 뒤에 다시 읽습니다(받아 오던 내용이 섞이지 않도록).
+    if (syncing && (keys.includes('state') || keys.includes('sync'))) {
+      tabReloadLater = true;
+      return;
+    }
     try {
       if (keys.includes('session')) {
         const ss2 = await dbGet('session');
@@ -2582,6 +2844,65 @@ if (window.visualViewport) {
   vv.addEventListener('scroll', kb);
 }
 
+// 예상하지 못한 오류가 나도 조용히 멈추지 않도록 알려 줍니다(같은 문구는 10초에 한 번만).
+let lastErrAt = 0;
+function reportError(err) {
+  console.error(err);
+  if (Date.now() - lastErrAt < 10000) return;
+  lastErrAt = Date.now();
+  try { toast('문제가 생겼습니다. 계속 이상하면 앱을 닫았다가 다시 열어 주세요.'); } catch (_) {}
+}
+window.addEventListener('error', (e) => reportError(e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => reportError(e.reason));
+function fatalScreen(err) {
+  console.error(err);
+  $('#main').innerHTML = `<section class="panel">${empty('화면을 그리지 못했습니다', '기록은 휴대폰에 그대로 있습니다. 다시 불러오기를 눌러 주세요. 계속되면 설정에서 백업을 내보낸 뒤 알려 주세요.')}<div class="btn-row" style="justify-content:center;margin-top:12px"><button class="btn primary" onclick="location.reload()">다시 불러오기</button></div></section>`;
+}
+
+// 비밀번호 재설정 메일의 링크로 들어온 경우: 주소의 #access_token=…&type=recovery 를 읽어 새 비밀번호를 받습니다.
+async function handleAuthRedirect() {
+  if (!location.hash || location.hash.length < 2) return;
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (!h.get('access_token') && !h.get('error')) return;
+  history.replaceState(null, '', location.pathname + location.search); // 주소창에서 토큰을 지움
+  if (h.get('error')) {
+    toast(/expired/i.test(h.get('error_description') || '') ? '링크가 만료되었습니다. 비밀번호 다시 정하기를 한 번 더 눌러 주세요.' : '링크를 처리하지 못했습니다. 다시 시도해 주세요.');
+    return;
+  }
+  if (h.get('type') !== 'recovery') return;
+  try {
+    const r = await fetch(apiBase() + '/auth/v1/user', { headers: { apikey: CFG.supabaseAnonKey, Authorization: 'Bearer ' + h.get('access_token') } });
+    const user = r.ok ? await r.json() : null;
+    await setSession({ access_token: h.get('access_token'), refresh_token: h.get('refresh_token'), expires_in: Number(h.get('expires_in')) || 3600, user });
+  } catch (_) {
+    return toast('인터넷 연결을 확인한 뒤 메일의 링크를 다시 열어 주세요.');
+  }
+  openModal({
+    title: '새 비밀번호 정하기',
+    desc: `${session?.user?.email ?? ''} 계정의 새 비밀번호를 넣어 주세요.`,
+    body: `${field('새 비밀번호', '<input name="password" type="password" autocomplete="new-password" minlength="6" placeholder="6자 이상">')}<label class="check"><input type="checkbox" id="showPw2"> 비밀번호 보이기</label>`,
+    onOpen: (b) => $('#showPw2', b).addEventListener('change', (e) => (modalForm.elements.password.type = e.target.checked ? 'text' : 'password')),
+    onSubmit: async (fd) => {
+      const password = String(fd.get('password') || '');
+      if (password.length < 6) return '비밀번호는 6자 이상으로 입력해 주세요.';
+      try {
+        const r = await fetch(apiBase() + '/auth/v1/user', {
+          method: 'PUT',
+          headers: { apikey: CFG.supabaseAnonKey, Authorization: 'Bearer ' + (await accessToken()), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) return `바꾸지 못했습니다: ${j.msg || j.message || r.status}`;
+      } catch (_) {
+        return '인터넷 연결을 확인해 주세요.';
+      }
+      toast('새 비밀번호로 바꿨습니다. 로그인된 상태입니다.');
+      if (!sync.householdId) setTimeout(formShare, 300);
+      else scheduleSync(0);
+    },
+  });
+}
+
 /* ───────────── 시작 ───────────── */
 (async function init() {
   try {
@@ -2607,7 +2928,15 @@ if (window.visualViewport) {
   }
   const params = new URLSearchParams(location.search);
   tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'home';
-  render();
+  try {
+    render();
+  } catch (err) {
+    fatalScreen(err);
+    return;
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  recoverTripDraft().catch(reportError);
+  if (configOk()) handleAuthRedirect().catch(reportError);
   if (car() && params.get('add') === '1') {
     if (tab === 'fuel') formFuel();
     else if (tab === 'mileage') formReading();

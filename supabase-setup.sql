@@ -122,3 +122,83 @@ grant execute on function public.is_member(uuid) to authenticated;
 grant select on public.households to authenticated;
 grant select, delete on public.members to authenticated;
 grant select, insert, update on public.entries to authenticated;
+
+-- ───────── 2026-12 추가: 초대 코드 바꾸기 · 가족 내보내기 · 계정 삭제 시 가족 기록 보존 ─────────
+-- (이 파일 전체를 다시 실행해도 안전합니다)
+
+-- 가족을 만든 사람이 계정을 지워도 가족 기록은 남도록
+alter table public.households alter column created_by drop not null;
+alter table public.households drop constraint if exists households_created_by_fkey;
+alter table public.households add constraint households_created_by_fkey
+  foreign key (created_by) references auth.users(id) on delete set null;
+
+-- 8자리 초대 코드 만들기
+create or replace function public.new_invite_code() returns text
+language plpgsql volatile set search_path = public as $$
+declare
+  code text;
+  b bytea;
+  alphabet constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+begin
+  loop
+    b := extensions.gen_random_bytes(8);
+    code := '';
+    for i in 0..7 loop
+      code := code || substr(alphabet, (get_byte(b, i) % 32) + 1, 1);
+    end loop;
+    exit when not exists (select 1 from public.households where invite_code = code);
+  end loop;
+  return code;
+end $$;
+
+-- 관리할 수 있는 사람: 가족을 만든 사람(만든 사람 계정이 없어졌으면 구성원 누구나)
+create or replace function public.can_manage(h uuid) returns boolean
+language sql security definer stable set search_path = public as $$
+  select exists (
+    select 1 from public.households
+    where id = h and (created_by = auth.uid() or (created_by is null and public.is_member(h)))
+  );
+$$;
+
+-- 가족 구성원 목록(이메일 포함). 같은 가족만 볼 수 있음
+create or replace function public.household_members(h uuid)
+returns table (user_id uuid, email text, joined_at timestamptz, is_creator boolean)
+language sql security definer stable set search_path = public as $$
+  select m.user_id, u.email::text, m.joined_at, (hh.created_by = m.user_id)
+  from public.members m
+  join auth.users u on u.id = m.user_id
+  join public.households hh on hh.id = m.household_id
+  where m.household_id = h and public.is_member(h)
+  order by m.joined_at;
+$$;
+
+-- 초대 코드 바꾸기(예전 코드는 더 이상 쓸 수 없음)
+create or replace function public.rotate_invite(h uuid) returns text
+language plpgsql security definer set search_path = public as $$
+declare
+  code text;
+begin
+  if not public.can_manage(h) then raise exception 'not allowed'; end if;
+  code := public.new_invite_code();
+  update public.households set invite_code = code where id = h;
+  return code;
+end $$;
+
+-- 구성원 내보내기(본인은 '공유 끄기'로 나감)
+create or replace function public.remove_member(h uuid, u uuid) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.can_manage(h) then raise exception 'not allowed'; end if;
+  if u = auth.uid() then raise exception 'cannot remove self'; end if;
+  delete from public.members where household_id = h and user_id = u;
+end $$;
+
+revoke execute on function public.new_invite_code() from public, anon, authenticated;
+revoke execute on function public.can_manage(uuid) from public, anon;
+revoke execute on function public.household_members(uuid) from public, anon;
+revoke execute on function public.rotate_invite(uuid) from public, anon;
+revoke execute on function public.remove_member(uuid, uuid) from public, anon;
+grant execute on function public.can_manage(uuid) to authenticated;
+grant execute on function public.household_members(uuid) to authenticated;
+grant execute on function public.rotate_invite(uuid) to authenticated;
+grant execute on function public.remove_member(uuid, uuid) to authenticated;

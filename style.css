@@ -104,7 +104,7 @@ span.sync-dot::after { inset: 0; }
 /* layout */
 .main { max-width: 720px; margin: 0 auto; padding: 16px; outline: none; }
 .stack { display: grid; gap: 14px; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; }
 .panel {
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 16px; box-shadow: var(--shadow);
@@ -252,7 +252,8 @@ dialog form { padding: 18px 18px 16px; display: flex; flex-direction: column; ma
 }
 .chip:hover, .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .photo-preview { width: 100%; max-height: 180px; object-fit: cover; border-radius: 12px; display: block; }
-.fuel-calc { font-weight: 600; color: var(--accent); min-height: 1.2em; }
+.fuel-calc { font-weight: 600; color: var(--accent); }
+.fuel-calc:empty, #priceHint:empty, #dueNext:empty { display: none; }
 .station-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; }
 .station-list button {
   text-align: left; border: 1px solid var(--line); background: var(--bg); border-radius: 10px;
@@ -328,3 +329,6 @@ input, select, textarea, .field input, .field select, .field textarea { font-siz
 .legend.fuel { background: var(--accent); }
 .legend.maint { background: var(--ok); }
 .modal-body .list .right { padding-right: 10px; } /* 스크롤 막대에 가리지 않도록 */
+.modal-desc { white-space: pre-line; }
+.linklike { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; min-height: 0; }
+input::placeholder { color: var(--muted); opacity: .55; }
