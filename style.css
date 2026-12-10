@@ -339,3 +339,5 @@ input::placeholder { color: var(--muted); opacity: .55; }
 .map-pin::after { content: ''; position: absolute; left: 50%; bottom: -7px; transform: translateX(-50%); border: 6px solid transparent; border-top-color: var(--accent); border-bottom: 0; }
 .map-pin.lp { background: #fff6e0; }
 .map-pin:focus-visible { outline: 3px solid var(--accent); }
+.station-list .price { color: var(--accent); font-weight: 700; }
+#nearSort { margin: 4px 0; }

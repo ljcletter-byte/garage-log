@@ -1755,9 +1755,9 @@ function drawKakaoMap(kakao, box, lat, lng, rows, onPick) {
     const el = document.createElement('button');
     el.type = 'button';
     el.className = 'map-pin' + (findLocalPay(r.name) ? ' lp' : '');
-    el.textContent = r.name.replace(/주유소$/, '').slice(0, 12);
+    el.textContent = r.name.replace(/주유소$/, '').slice(0, 10) + (r.price ? ` ${fmtKm(r.price)}` : '');
     el.title = `${r.name} · ${fmt1(r.km)} km${r.addr ? ' · ' + r.addr : ''}`;
-    el.addEventListener('click', () => onPick(r.name));
+    el.addEventListener('click', () => onPick(r));
     new kakao.maps.CustomOverlay({ position: pos, content: el, yAnchor: 1, zIndex: 2 }).setMap(map);
   });
   // 대화상자 안에서 처음 보일 때 크기를 다시 계산
@@ -1765,6 +1765,52 @@ function drawKakaoMap(kakao, box, lat, lng, rows, onPick) {
     map.relayout();
     map.setBounds(bounds, 30, 30, 30, 30);
   });
+}
+
+/* ───────────── 오늘 주유소 가격 (오피넷, Supabase 함수 'opinet'을 거쳐서) ───────────── */
+// 로그인한 상태(가족 공유)에서만 씁니다. 함수가 없거나 실패하면 null → 가격 없이 표시
+async function opinetPrices(lat, lng) {
+  if (!configOk() || !session) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const r = await fetch(apiBase() + '/functions/v1/opinet', {
+      method: 'POST',
+      headers: { apikey: CFG.supabaseAnonKey, Authorization: 'Bearer ' + (await accessToken()), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat, lng, fuel: car()?.fuelType || '휘발유', radius: 3000 }),
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return Array.isArray(j.stations) ? j.stations.filter((s) => s && s.price > 0 && Number.isFinite(s.lat) && Number.isFinite(s.lng)) : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// 지도(카카오·OSM)의 주유소와 오피넷 주유소를 위치(150m 안)나 이름으로 짝지어 가격을 붙입니다.
+function attachPrices(rows, ops) {
+  if (!ops || !ops.length) return rows;
+  const core = (n) => normName(n).replace(/(sk에너지|sk|gs칼텍스|gs|hd현대오일뱅크|현대오일뱅크|s-oil|에쓰오일|오일뱅크|알뜰|셀프|주유소|직영|\(주\)|㈜)/g, '');
+  const used = new Set();
+  for (const r of rows) {
+    if (!Number.isFinite(r.lat) || !Number.isFinite(r.lng)) continue;
+    let best = null, bestM = Infinity;
+    for (const o of ops) {
+      if (used.has(o.id)) continue;
+      const m = haversineKm(r, o) * 1000;
+      const nameHit = core(r.name) && core(r.name) === core(o.name);
+      const score = nameHit ? m / 4 : m; // 이름이 같으면 조금 멀어도 같은 곳으로 봄
+      if ((m <= 150 || (nameHit && m <= 600)) && score < bestM) {
+        best = o;
+        bestM = score;
+      }
+    }
+    if (best) {
+      used.add(best.id);
+      r.price = best.price;
+    }
+  }
+  return rows;
 }
 
 // 공개 지도(OpenStreetMap) Overpass 서버. 첫 서버가 15초 안에 답하지 않으면 예비 서버로 다시 묻습니다.
@@ -1797,7 +1843,7 @@ async function nearbyStations(lat, lng) {
     .map((e) => {
       const p = e.type === 'node' ? { lat: e.lat, lng: e.lon } : { lat: e.center?.lat, lng: e.center?.lon };
       const t = e.tags || {};
-      return { name: t['name:ko'] || t.name || t.brand || '', km: p.lat ? haversineKm({ lat, lng }, p) : 99 };
+      return { name: t['name:ko'] || t.name || t.brand || '', km: p.lat ? haversineKm({ lat, lng }, p) : 99, lat: p.lat, lng: p.lng };
     })
     .filter((r) => r.name) // 지도에 이름이 없는 주유소는 고를 수 없으니 뺍니다
     .sort((a, b) => a.km - b.km);
@@ -1840,6 +1886,7 @@ function formFuel(id) {
         <div style="display:flex;gap:6px">${inputText('station', fr?.station, 'GS칼텍스 천안점', 'style="flex:1" aria-label="주유소 이름" list="stationOpts" autocomplete="off"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
         <datalist id="stationOpts">${pastStations().map((s) => `<option value="${esc(s)}"></option>`).join('')}</datalist>
         <div class="small muted" id="nearMsg"></div>
+        <div class="seg" id="nearSort" role="group" aria-label="정렬" hidden><button type="button" class="chip" data-sort="near">가까운 순</button><button type="button" class="chip" data-sort="price">싼 순</button></div>
         <div class="near-map" id="nearMap" hidden></div>
         <div class="station-list" id="nearList"></div>
       </div>
@@ -1909,39 +1956,69 @@ function formFuel(id) {
         if (pastStations().includes(f.station.value)) applyStation(); // 자동완성 목록에서 고른 경우
       });
       const msg = $('#nearMsg', b), list = $('#nearList', b), mapBox = $('#nearMap', b);
-      const pick = (name) => {
-        f.station.value = name;
-        f.localPay.checked = !!findLocalPay(name);
+      const pick = (r) => {
+        f.station.value = r.name;
+        f.localPay.checked = !!findLocalPay(r.name);
         list.innerHTML = '';
         msg.textContent = '';
         mapBox.hidden = true;
         mapBox.innerHTML = '';
+        sortBox.hidden = true;
         applyStation();
+        if (r.price > 0) {
+          // 오늘 오피넷 가격이 있으면 지난 단가 대신 그 값을 넣음
+          f.pricePerLiter.value = r.price;
+          priceTouched = true;
+          hint.textContent = `오늘 오피넷 가격 ${fmtKm(r.price)}원을 넣었습니다. 주유기 단가와 다르면 고쳐 주세요.`;
+          upd();
+        }
       };
+      const sortBox = $('#nearSort', b);
+      let nearRows = [], nearKakao = null, nearAt = null;
       const drawList = (rows) => {
         list.innerHTML = rows
           .map((r, i) => {
             const lp = findLocalPay(r.name);
-            const sp = stationPrice(r.name, fr?.id);
-            return `<button type="button" data-i="${i}"><span>${esc(r.name)} ${lp ? `<span class="badge accent">${esc(lp.card)}</span>` : ''}</span><span class="muted num">${sp ? `지난 ${fmtKm(sp.price)}원 · ` : ''}${fmt1(r.km)} km</span></button>`;
+            const sp = r.price ? null : stationPrice(r.name, fr?.id);
+            const right = r.price ? `<b class="price">${fmtKm(r.price)}원</b> · ` : sp ? `지난 ${fmtKm(sp.price)}원 · ` : '';
+            return `<button type="button" data-i="${i}"><span>${esc(r.name)} ${lp ? `<span class="badge accent">${esc(lp.card)}</span>` : ''}</span><span class="muted num">${right}${fmt1(r.km)} km</span></button>`;
           })
           .join('');
-        list.querySelectorAll('button').forEach((btn) => btn.addEventListener('click', () => pick(rows[Number(btn.dataset.i)].name)));
+        list.querySelectorAll('button').forEach((btn) => btn.addEventListener('click', () => pick(rows[Number(btn.dataset.i)])));
       };
-      // 카카오맵 키가 있으면 지도와 카카오 장소 검색, 없거나 실패하면 공개 지도(OpenStreetMap) 목록
+      const show = (order) => {
+        const rows = [...nearRows].sort(order === 'price' ? (a, b) => (a.price || 1e9) - (b.price || 1e9) || a.km - b.km : (a, b) => a.km - b.km);
+        sortBox.querySelectorAll('[data-sort]').forEach((c) => {
+          c.classList.toggle('on', c.dataset.sort === order);
+          c.setAttribute('aria-pressed', c.dataset.sort === order);
+        });
+        if (nearKakao) drawKakaoMap(nearKakao, mapBox, nearAt[0], nearAt[1], rows, pick);
+        drawList(rows);
+      };
+      sortBox.querySelectorAll('[data-sort]').forEach((c) => c.addEventListener('click', () => show(c.dataset.sort)));
+      const finish = (rows, label) => {
+        nearRows = rows;
+        const priced = rows.filter((r) => r.price).length;
+        msg.textContent = `주변 ${rows.length}곳${priced ? ` · 오늘 가격 ${priced}곳` : ''} · ${label}`;
+        sortBox.hidden = !priced;
+        show('near');
+      };
+      // 카카오맵 키가 있으면 지도와 카카오 장소 검색, 없거나 실패하면 공개 지도(OpenStreetMap) 목록. 오늘 가격은 오피넷(가능할 때)
       const showNearby = async (lat, lng) => {
+        msg.textContent = '주변 주유소를 찾는 중…';
+        const pricesP = opinetPrices(lat, lng).catch((err) => (console.warn('opinet', err), null));
         if (CFG.kakaoJsKey) {
           try {
-            msg.textContent = '주변 주유소를 찾는 중…';
             const kakao = await loadKakao();
             // LPG 차는 충전소만, 그 밖의 차는 LPG 충전소를 뺌
             const isLpg = (r) => /LPG|엘피지|가스충전|충전소/i.test(r.name);
             const rows = (await kakaoStations(kakao, lat, lng)).filter((r) => (car()?.fuelType === 'LPG' ? isLpg(r) : !isLpg(r)));
             if (!rows.length) return (msg.textContent = '2km 안에서 주유소를 찾지 못했습니다. 이름을 직접 입력해 주세요.');
-            msg.textContent = `주변 ${rows.length}곳 · 지도의 핀이나 아래 목록에서 고르세요`;
+            attachPrices(rows, await pricesP);
+            nearKakao = kakao;
+            nearAt = [lat, lng];
             mapBox.hidden = false;
-            drawKakaoMap(kakao, mapBox, lat, lng, rows, pick);
-            drawList(rows);
+            finish(rows, '지도의 핀이나 아래 목록에서 고르세요');
             return;
           } catch (err) {
             console.warn('kakao', err);
@@ -1950,8 +2027,9 @@ function formFuel(id) {
         try {
           const rows = await nearbyStations(lat, lng);
           if (!rows.length) return (msg.textContent = '2km 안에서 이름이 있는 주유소를 찾지 못했습니다.');
-          msg.textContent = `주변 ${rows.length}곳 · 공개 지도(OpenStreetMap) 기준`;
-          drawList(rows);
+          attachPrices(rows, await pricesP);
+          nearKakao = null;
+          finish(rows, '공개 지도(OpenStreetMap) 기준');
         } catch (_) {
           msg.textContent = '주유소 조회에 응답이 없습니다. 이름을 직접 입력해 주세요.';
         }
