@@ -115,6 +115,7 @@ const KINDS = [
   ['record', 'records'],
   ['fuel', 'fuel'],
   ['trip', 'trips'],
+  ['station', 'stations'], // 내 주유소(자주 가는 주유소) — 차와 상관없이 가족이 함께 씀
 ];
 const LIST_OF = Object.fromEntries(KINDS);
 
@@ -126,8 +127,9 @@ const emptyState = () => ({
   records: [],
   fuel: [],
   trips: [],
+  stations: [],
   // prefs는 이 기기에만 해당하고 동기화하지 않습니다.
-  prefs: { lastBackup: null, currentCarId: null, myName: '', fuelMode: null },
+  prefs: { lastBackup: null, currentCarId: null, myName: '', fuelMode: null, navApp: null },
 });
 // ver = 기록별로 마지막으로 확인한 서버 버전(updated_at). 다른 휴대폰이 그사이 고쳤는지 알아내는 데 씁니다.
 const emptySync = () => ({ householdId: null, householdName: '', inviteCode: '', lastPull: null, lastSync: null, pending: {}, seq: 0, ver: {} });
@@ -188,6 +190,14 @@ const NORM = {
           id: ss(t.id) || uid(), carId: ss(t.carId) || cid, startedAt: String(t.startedAt), endedAt: String(t.endedAt || t.startedAt),
           distanceKm: nn(t.distanceKm) ?? 0, points: t.points.filter((p) => p && typeof p === 'object' && Number.isFinite(p.lat) && Number.isFinite(p.lng)), by: ss(t.by),
         },
+  station: (s) =>
+    !s.name || !Number.isFinite(nn(s.lat)) || !Number.isFinite(nn(s.lng))
+      ? null
+      : {
+          id: ss(s.id) || uid(), name: String(s.name).slice(0, 60), lat: nn(s.lat), lng: nn(s.lng),
+          opId: ss(s.opId), // 오피넷 주유소 번호(오늘 가격 조회용). 모르면 위치로 찾아서 채움
+          addr: ss(s.addr), brand: ss(s.brand), order: nn(s.order) ?? 0, by: ss(s.by),
+        },
 };
 
 // 저장된 데이터나 백업을 현재(차 여러 대) 형식으로 바꿉니다.
@@ -207,6 +217,7 @@ function toV2(d) {
     out.prefs.currentCarId = ss(d.prefs.currentCarId);
     out.prefs.myName = ss(d.prefs.myName) || '';
     out.prefs.fuelMode = ['amount', 'liters'].includes(d.prefs.fuelMode) ? d.prefs.fuelMode : null;
+    out.prefs.navApp = ['kakao', 'naver', 'tmap'].includes(d.prefs.navApp) ? d.prefs.navApp : null;
   }
   return out;
 }
@@ -524,6 +535,7 @@ function render() {
   }
   const views = { home: viewHome, maintenance: viewMaintenance, mileage: viewMileage, fuel: viewFuel, trips: viewTrips };
   main.innerHTML = carBar() + views[tab]();
+  if (tab === 'home' || tab === 'fuel') loadFavPrices();
 }
 
 const ICON = {
@@ -649,6 +661,7 @@ function viewHome() {
       ${stat('이번 달 주행', fmtKm(kmInMonth(month, obs)), 'km')}
       ${stat('이번 달 주유비', fs.monthCost ? fmtKm(fs.monthCost) : '0', '원')}
     </div>
+    ${favPanel()}
     <section class="panel">
       <div class="panel-head"><div><h2>다음 정비</h2><div class="sub">${summary}</div></div><button class="btn ghost" data-tab-go="maintenance">전체 보기</button></div>
       ${
@@ -1019,9 +1032,11 @@ function viewFuel() {
     </div>
     <div class="btn-row">
       <button class="btn primary" data-action="add-fuel">주유 기록</button>
+      <button class="btn" data-action="fav-near">주변 주유소</button>
       <button class="btn" data-action="localpay">지역화폐 가맹 주유소</button>
       <button class="btn" data-action="stats">비용 통계</button>
     </div>
+    ${favPanel()}
     <section class="panel">
       <div class="panel-head"><div><h2>주유 내역</h2><div class="sub">${rows.length}건</div></div></div>
       ${
@@ -1808,9 +1823,484 @@ function attachPrices(rows, ops) {
     if (best) {
       used.add(best.id);
       r.price = best.price;
+      r.opId = best.id;
+      if (!r.brand) r.brand = best.brand;
     }
   }
   return rows;
+}
+// 내 주유소: 오피넷 주유소 번호로 연료별 오늘 가격 { 번호: { prices: {B027:…}, at } }
+async function opinetDetail(ids) {
+  if (!configOk() || !session || !ids.length) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch(apiBase() + '/functions/v1/opinet', {
+      method: 'POST',
+      headers: { apikey: CFG.supabaseAnonKey, Authorization: 'Bearer ' + (await accessToken()), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (!Array.isArray(j.stations)) return null;
+    return Object.fromEntries(j.stations.filter((s) => s && s.id && s.prices).map((s) => [s.id, s]));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 주변 주유소 찾기 (주유 기록 양식과 '주변 주유소' 화면이 함께 씀)
+// 카카오맵 키가 있으면 카카오 장소 검색, 없거나 실패하면 공개 지도(OpenStreetMap). 오늘 가격은 오피넷(로그인 시)
+async function lookupNearby(lat, lng) {
+  const pricesP = opinetPrices(lat, lng).catch((err) => (console.warn('opinet', err), null));
+  if (CFG.kakaoJsKey) {
+    try {
+      const kakao = await loadKakao();
+      // LPG 차는 충전소만, 그 밖의 차는 LPG 충전소를 뺌
+      const isLpg = (r) => /LPG|엘피지|가스충전|충전소/i.test(r.name);
+      const rows = (await kakaoStations(kakao, lat, lng)).filter((r) => (car()?.fuelType === 'LPG' ? isLpg(r) : !isLpg(r)));
+      if (!rows.length) return { rows, kakao: null, empty: '2km 안에서 주유소를 찾지 못했습니다.' };
+      attachPrices(rows, await pricesP);
+      return { rows, kakao, label: '지도의 핀이나 아래 목록에서 고르세요' };
+    } catch (err) {
+      console.warn('kakao', err);
+    }
+  }
+  const rows = await nearbyStations(lat, lng);
+  if (!rows.length) return { rows, kakao: null, empty: '2km 안에서 이름이 있는 주유소를 찾지 못했습니다.' };
+  attachPrices(rows, await pricesP);
+  return { rows, kakao: null, label: '공개 지도(OpenStreetMap) 기준' };
+}
+function hereNow() {
+  return new Promise((resolve, reject) => {
+    if (!('geolocation' in navigator)) return reject(new Error('이 브라우저는 위치 기능을 지원하지 않습니다.'));
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve([pos.coords.latitude, pos.coords.longitude]),
+      (err) => reject(new Error(err.code === err.PERMISSION_DENIED ? '위치 권한이 꺼져 있어 주변 주유소를 찾을 수 없습니다.' : '현재 위치를 확인하지 못했습니다.')),
+      { enableHighAccuracy: true, timeout: 15000 }
+    );
+  });
+}
+
+/* ───────────── 내 주유소 (자주 가는 주유소 등록 · 오늘 가격 · 길안내) ───────────── */
+const PROD = { 휘발유: 'B027', 하이브리드: 'B027', 경유: 'D047', 고급휘발유: 'B034', LPG: 'K015' };
+const MAX_FAV = 12;
+const favList = () => [...state.stations].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, 'ko'));
+// 이미 등록한 주유소인지: 오피넷 번호가 같거나, 이름이 같고 300m 안
+function favOf(r) {
+  return state.stations.find(
+    (s) => (r.opId && s.opId === r.opId) || (normName(s.name) === normName(r.name) && (!Number.isFinite(r.lat) || haversineKm(s, r) < 0.3))
+  );
+}
+async function toggleFav(r) {
+  const hit = favOf(r);
+  if (hit) {
+    state.stations = state.stations.filter((s) => s.id !== hit.id);
+    await commit(`‘${hit.name}’${eulReul(hit.name)} 내 주유소에서 뺐습니다.`);
+    return false;
+  }
+  if (!Number.isFinite(r.lat)) return toast('위치를 알 수 없는 주유소는 등록할 수 없습니다.'), false;
+  if (state.stations.length >= MAX_FAV) return toast(`내 주유소는 ${MAX_FAV}곳까지 등록할 수 있습니다.`), false;
+  const order = state.stations.reduce((m, s) => Math.max(m, s.order + 1), 0);
+  state.stations.push(NORM.station({ name: r.name, lat: r.lat, lng: r.lng, opId: r.opId, addr: r.addr, brand: r.brand, order, by: me() }));
+  favPrices.at = 0;
+  await commit(`‘${r.name}’${eulReul(r.name)} 내 주유소에 등록했습니다.`);
+  return true;
+}
+
+// 오늘 가격은 30분 동안 기억해 두고 다시 묻지 않습니다(화면을 다시 그릴 때마다 묻지 않도록).
+const favPrices = { at: 0, data: {}, busy: false, err: '' };
+async function loadFavPrices(force) {
+  if (favPrices.busy || !state.stations.length) return;
+  if (!force && Date.now() - favPrices.at < 30 * 60000) return;
+  if (!configOk() || !session) {
+    favPrices.err = 'login';
+    return paintFav();
+  }
+  favPrices.busy = true;
+  favPrices.err = '';
+  paintFav();
+  try {
+    // 오피넷 번호를 모르는 주유소는 그 위치 주변 가격 목록에서 찾아 번호를 채워 둡니다(한 번만).
+    let fixed = false;
+    for (const s of state.stations.filter((x) => !x.opId)) {
+      const ops = await opinetPrices(s.lat, s.lng).catch(() => null);
+      if (!ops) continue;
+      const row = { name: s.name, lat: s.lat, lng: s.lng };
+      attachPrices([row], ops);
+      if (row.opId && !state.stations.some((x) => x.opId === row.opId)) {
+        s.opId = row.opId;
+        fixed = true;
+      }
+    }
+    if (fixed) {
+      if (sync.householdId) trackChanges();
+      await dbPut({ state, sync });
+      scheduleSync();
+    }
+    const ids = state.stations.map((s) => s.opId).filter(Boolean);
+    const d = ids.length ? await opinetDetail(ids) : {};
+    if (d) {
+      favPrices.data = d;
+      favPrices.at = Date.now();
+    } else favPrices.err = 'fail';
+  } catch (err) {
+    console.warn('fav prices', err);
+    favPrices.err = 'fail';
+  } finally {
+    favPrices.busy = false;
+    paintFav();
+  }
+}
+// 현재 차의 연료 기준 오늘 가격
+function favPrice(s) {
+  const d = s.opId && favPrices.data[s.opId];
+  if (!d) return null;
+  return d.prices[PROD[car()?.fuelType] || 'B027'] || null;
+}
+function favRows() {
+  const list = favList().map((s) => ({ s, p: favPrice(s) }));
+  // 싼 순서(가격을 모르는 곳은 뒤로), 같으면 등록 순서
+  return list.sort((a, b) => (a.p || 1e9) - (b.p || 1e9) || a.s.order - b.s.order);
+}
+function favPanelBody() {
+  const rows = favRows();
+  if (!rows.length)
+    return empty('자주 가는 주유소를 등록해 두세요', '오늘 가격을 싼 순서로 보여 드리고, 누르면 카카오맵·네이버지도·T맵으로 바로 길안내를 받을 수 있습니다.', '<button class="btn primary" data-action="fav-near">주변에서 찾아 등록</button>');
+  const fuel = car()?.fuelType || '휘발유';
+  const low = rows.find((r) => r.p)?.p;
+  const note =
+    favPrices.err === 'login'
+      ? '오늘 가격은 가족 공유에 로그인하면 보입니다.'
+      : favPrices.busy
+        ? '오늘 가격을 불러오는 중…'
+        : favPrices.err === 'fail'
+          ? '오늘 가격을 불러오지 못했습니다.'
+          : favPrices.at
+            ? `${fuel} 기준 · ${fmtTime(new Date(favPrices.at).toISOString())} 오피넷${rows.some((r) => !r.p) ? ' · — 는 오피넷에서 찾지 못한 곳' : ''}`
+            : '';
+  return `<ul class="list fav-list">${rows
+    .map(({ s, p }) => {
+      const cheap = p && p === low && rows.filter((r) => r.p).length > 1;
+      return `<li><div class="grow click-row" role="button" tabindex="0" data-action="fav-open" data-id="${esc(s.id)}" aria-label="${esc(s.name)} 길안내">
+        <div class="title">${esc(s.name)} ${cheap ? '<span class="badge accent">가장 쌈</span>' : ''}</div>
+        <div class="meta">${esc(s.addr || s.brand || '')}</div></div>
+        <div class="right num">${p ? `<b class="price">${fmtKm(p)}원</b>` : '<span class="small muted">—</span>'}</div>
+        <button class="btn small nav-go" data-action="fav-open" data-id="${esc(s.id)}">길안내</button></li>`;
+    })
+    .join('')}</ul><div class="small muted" id="favNote" style="margin-top:6px">${esc(note)}</div>`;
+}
+function favPanel() {
+  return `<section class="panel" id="favPanel">
+    <div class="panel-head"><div><h2>내 주유소</h2><div class="sub">오늘 가격 · 누르면 길안내</div></div>
+      <div class="btn-row"><button class="btn ghost small" data-action="fav-refresh" aria-label="가격 새로 고침" title="가격 새로 고침">↻</button><button class="btn ghost" data-action="fav-manage">관리</button></div></div>
+    <div id="favBody">${favPanelBody()}</div>
+  </section>`;
+}
+// 화면 전체를 다시 그리지 않고 '내 주유소' 칸만 고칩니다.
+function paintFav() {
+  const box = $('#favBody');
+  if (box) box.innerHTML = favPanelBody();
+}
+
+// 길안내: 휴대폰에서는 앱을 바로 열고(없으면 웹 지도·앱 설치 화면), PC에서는 웹 지도
+const NAV_APPS = { kakao: '카카오맵', naver: '네이버지도', tmap: 'T맵' };
+const isAndroid = () => /Android/i.test(navigator.userAgent);
+const isIOS = () => /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function navLinks(app, s) {
+  const name = s.name, lat = s.lat, lng = s.lng, n = encodeURIComponent(name);
+  const appName = encodeURIComponent(location.hostname || 'garage-log');
+  if (app === 'kakao')
+    return { scheme: `kakaomap://route?ep=${lat},${lng}&by=CAR`, pkg: 'net.daum.android.map', web: `https://map.kakao.com/link/to/${n},${lat},${lng}` };
+  if (app === 'naver')
+    return {
+      scheme: `nmap://navigation?dlat=${lat}&dlng=${lng}&dname=${n}&appname=${appName}`,
+      pkg: 'com.nhn.android.nmap',
+      web:
+        isAndroid() || isIOS()
+          ? `https://m.map.naver.com/route.nhn?menu=route&ename=${n}&ex=${lng}&ey=${lat}&pathType=0&showMap=true`
+          : `https://map.naver.com/index.nhn?elng=${lng}&elat=${lat}&etext=${n}&menu=route&pathType=0`,
+    };
+  return {
+    scheme: `tmap://route?goalname=${n}&goalx=${lng}&goaly=${lat}`,
+    pkg: 'com.skt.tmap.ku',
+    web: isIOS() ? 'https://apps.apple.com/kr/app/id431589174' : 'https://play.google.com/store/apps/details?id=com.skt.tmap.ku',
+  };
+}
+function startNav(app, s) {
+  const L = navLinks(app, s);
+  if (state.prefs.navApp !== app) {
+    state.prefs.navApp = app;
+    dbPut({ state }).catch(() => {});
+  }
+  if (isAndroid()) {
+    // 안드로이드: 앱이 없으면 자동으로 웹 지도(또는 설치 화면)로
+    const rest = L.scheme.replace(/^[a-z]+:\/\//, '');
+    const scheme = L.scheme.split(':')[0];
+    location.href = `intent://${rest}#Intent;scheme=${scheme};package=${L.pkg};S.browser_fallback_url=${encodeURIComponent(L.web)};end`;
+    return;
+  }
+  if (isIOS()) {
+    // 아이폰: 앱을 열어 보고, 1.5초 안에 앱으로 넘어가지 않으면 웹 지도(또는 앱스토어)
+    const t = setTimeout(() => {
+      if (document.visibilityState === 'visible') location.href = L.web;
+    }, 1500);
+    document.addEventListener('visibilitychange', () => clearTimeout(t), { once: true });
+    location.href = L.scheme;
+    return;
+  }
+  // PC: T맵은 휴대폰 앱만 있어서 카카오맵 웹으로 안내
+  if (app === 'tmap') {
+    toast('T맵은 휴대폰에서만 열 수 있어 카카오맵 웹으로 엽니다.');
+    window.open(navLinks('kakao', s).web, '_blank', 'noopener');
+    return;
+  }
+  window.open(L.web, '_blank', 'noopener');
+}
+// 주유소 하나: 오늘 가격 + 길안내 앱 고르기 + 등록/빼기
+function stationSheet(s, back) {
+  const fav = favOf(s);
+  const fuel = car()?.fuelType || '휘발유';
+  const d = fav?.opId && favPrices.data[fav.opId];
+  const p = s.price || (fav && favPrice(fav));
+  const others = d
+    ? Object.entries({ B027: '휘발유', D047: '경유', B034: '고급휘발유', K015: 'LPG' })
+        .filter(([c]) => d.prices[c] && c !== (PROD[fuel] || 'B027'))
+        .map(([c, nm]) => `${nm} ${fmtKm(d.prices[c])}원`)
+        .join(' · ')
+    : '';
+  const last = state.prefs.navApp;
+  const order = last ? [last, ...Object.keys(NAV_APPS).filter((k) => k !== last)] : Object.keys(NAV_APPS);
+  openModal({
+    title: s.name,
+    desc: [s.addr, s.brand].filter(Boolean).join(' · '),
+    body: `${p ? `<div class="fav-price"><span class="muted small">${esc(fuel)} 오늘</span> <b class="num">${fmtKm(p)}원</b>${others ? `<div class="small muted">${esc(others)}</div>` : ''}</div>` : ''}
+      <div class="small muted" style="margin:8px 0 6px">어느 앱으로 길안내를 받을까요?</div>
+      <div class="nav-apps">${order
+        .map((k) => `<button type="button" class="btn ${k === last ? 'primary' : ''} nav-${k}" data-nav="${k}">${NAV_APPS[k]}</button>`)
+        .join('')}</div>
+      <p class="small muted" style="margin:8px 0 0">${isAndroid() || isIOS() ? '앱이 없으면 웹 지도나 앱 설치 화면이 열립니다.' : 'PC에서는 웹 지도가 새 창으로 열립니다.'}</p>`,
+    actions: `<button type="button" class="btn ${fav ? 'danger' : ''}" id="favToggle">${fav ? '내 주유소에서 빼기' : '☆ 내 주유소에 등록'}</button><span class="spacer"></span><button type="button" class="btn" ${back ? 'id="sheetBack"' : 'data-close'}>${back ? '목록으로' : '닫기'}</button>`,
+    onOpen: (b) => {
+      b.querySelectorAll('[data-nav]').forEach((btn) => btn.addEventListener('click', () => startNav(btn.dataset.nav, s)));
+      $('#favToggle').addEventListener('click', async () => {
+        await toggleFav(s);
+        if (back) back();
+        else modal.close();
+      });
+      if (back) $('#sheetBack').addEventListener('click', back);
+    },
+  });
+}
+
+// 주변 주유소 화면: 지도 + 오늘 가격 + 등록 · 길안내
+let nearState = null;
+function formNearby() {
+  openModal({
+    title: '주변 주유소',
+    desc: '오늘 가격을 보고, 주유소를 누르면 길안내를 받거나 내 주유소에 등록할 수 있습니다.',
+    body: `<div class="small muted" id="nbMsg">현재 위치를 찾는 중…</div>
+      <div class="seg" id="nbSort" role="group" aria-label="정렬" hidden><button type="button" class="chip" data-sort="near">가까운 순</button><button type="button" class="chip" data-sort="price">싼 순</button></div>
+      <div class="near-map" id="nbMap" hidden></div>
+      <div class="station-list tall" id="nbList"></div>`,
+    actions: '<button type="button" class="btn" data-close>닫기</button>',
+    onOpen: (b) => {
+      if (nearState && Date.now() - nearState.t < 5 * 60000) return drawNearby(b, nearState.order);
+      hereNow()
+        .then(async ([lat, lng]) => {
+          $('#nbMsg', b).textContent = '주변 주유소를 찾는 중…';
+          const res = await lookupNearby(lat, lng);
+          if (!res.rows.length) return ($('#nbMsg', b).textContent = res.empty);
+          nearState = { ...res, lat, lng, t: Date.now(), order: 'near' };
+          if (b.isConnected) drawNearby(b, 'near');
+        })
+        .catch((err) => {
+          if (b.isConnected) $('#nbMsg', b).textContent = err.message === 'lookup' ? '주유소 조회에 응답이 없습니다. 잠시 뒤 다시 시도해 주세요.' : err.message;
+        });
+    },
+  });
+}
+function drawNearby(b, order) {
+  const st = nearState;
+  st.order = order;
+  const rows = [...st.rows].sort(order === 'price' ? (x, y) => (x.price || 1e9) - (y.price || 1e9) || x.km - y.km : (x, y) => x.km - y.km);
+  const priced = rows.filter((r) => r.price).length;
+  $('#nbMsg', b).textContent = `주변 ${rows.length}곳${priced ? ` · 오늘 가격 ${priced}곳` : session ? '' : ' · 오늘 가격은 로그인하면 보입니다'} · ☆ = 내 주유소에 등록`;
+  const sortBox = $('#nbSort', b);
+  sortBox.hidden = !priced;
+  sortBox.querySelectorAll('[data-sort]').forEach((c) => {
+    c.classList.toggle('on', c.dataset.sort === order);
+    c.setAttribute('aria-pressed', c.dataset.sort === order);
+    c.onclick = () => drawNearby(b, c.dataset.sort);
+  });
+  const reopen = () => formNearby();
+  const open = (r) => stationSheet(r, reopen);
+  const mapBox = $('#nbMap', b);
+  if (st.kakao) {
+    mapBox.hidden = false;
+    drawKakaoMap(st.kakao, mapBox, st.lat, st.lng, rows, open);
+  }
+  const list = $('#nbList', b);
+  list.innerHTML = rows
+    .map((r, i) => {
+      const on = !!favOf(r);
+      return `<div class="st-row"><button type="button" class="st-main" data-i="${i}"><span>${esc(r.name)}</span><span class="muted num">${r.price ? `<b class="price">${fmtKm(r.price)}원</b> · ` : ''}${fmt1(r.km)} km</span></button><button type="button" class="st-star ${on ? 'on' : ''}" data-star="${i}" aria-pressed="${on}" aria-label="${esc(r.name)} 내 주유소 ${on ? '빼기' : '등록'}" title="${on ? '내 주유소에서 빼기' : '내 주유소에 등록'}">${on ? '★' : '☆'}</button></div>`;
+    })
+    .join('');
+  list.querySelectorAll('.st-main').forEach((btn) => btn.addEventListener('click', () => open(rows[Number(btn.dataset.i)])));
+  list.querySelectorAll('[data-star]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const top = list.scrollTop;
+      await toggleFav(rows[Number(btn.dataset.star)]);
+      if (b.isConnected) {
+        drawNearby(b, order);
+        list.scrollTop = top;
+      }
+    })
+  );
+}
+
+// 내 주유소 관리: 순서 바꾸기 · 이름 고치기 · 빼기 · 추가
+function formFavManage() {
+  const list = favList();
+  openModal({
+    title: '내 주유소 관리',
+    desc: `${list.length}/${MAX_FAV}곳 · 가족 공유를 켜 두면 가족 휴대폰에도 같은 목록이 보입니다.`,
+    body: `${
+      stationSyncBlocked
+        ? '<div class="notice warn small" style="padding:8px 12px">서버 설정이 아직 옛 버전이라 내 주유소가 가족과 공유되지 않습니다. 설정 안내(supabase-setup.sql)를 한 번 다시 실행해 주세요.</div>'
+        : ''
+    }${
+      list.length
+        ? `<ul class="list fav-manage">${list
+            .map(
+              (s, i) => `<li><div class="grow">${inputText('n_' + s.id, s.name, '주유소 이름', `aria-label="${esc(s.name)} 이름" maxlength="60"`)}<div class="meta">${esc(s.addr || '')}${s.opId ? '' : ' · 오늘 가격 연결 전'}</div></div>
+              <div class="btn-row"><button type="button" class="btn small" data-mv="${i}" data-d="-1" ${i ? '' : 'disabled'} aria-label="위로">↑</button><button type="button" class="btn small" data-mv="${i}" data-d="1" ${i < list.length - 1 ? '' : 'disabled'} aria-label="아래로">↓</button><button type="button" class="del-btn" data-rm="${esc(s.id)}" aria-label="${esc(s.name)} 빼기" title="빼기">✕</button></div></li>`
+            )
+            .join('')}</ul>`
+        : '<p class="muted">아직 등록한 주유소가 없습니다.</p>'
+    }
+      <div class="btn-row" style="margin-top:10px"><button type="button" class="btn" id="favAddNear">＋ 주변에서 찾아 등록</button>${CFG.kakaoJsKey ? '<button type="button" class="btn" id="favAddSearch">＋ 이름으로 찾기</button>' : ''}</div>`,
+    onOpen: (b) => {
+      // 이름 고친 내용을 먼저 반영한 뒤 순서를 바꾸거나 다른 화면으로 갑니다
+      const keepNames = () => {
+        for (const s of state.stations) {
+          const v = modalForm.elements['n_' + s.id]?.value?.trim();
+          if (v) s.name = v.slice(0, 60);
+        }
+      };
+      b.querySelectorAll('[data-mv]').forEach((btn) =>
+        btn.addEventListener('click', async () => {
+          keepNames();
+          const arr = favList();
+          const i = Number(btn.dataset.mv), j = i + Number(btn.dataset.d);
+          [arr[i], arr[j]] = [arr[j], arr[i]];
+          arr.forEach((s, k) => (s.order = k));
+          await commit();
+          formFavManage();
+        })
+      );
+      b.querySelectorAll('[data-rm]').forEach((btn) =>
+        btn.addEventListener('click', async () => {
+          keepNames();
+          const s = state.stations.find((x) => x.id === btn.dataset.rm);
+          state.stations = state.stations.filter((x) => x.id !== btn.dataset.rm);
+          await commit(s ? `‘${s.name}’${eulReul(s.name)} 뺐습니다.` : '');
+          formFavManage();
+        })
+      );
+      $('#favAddNear', b).addEventListener('click', async () => {
+        keepNames();
+        await commit();
+        formNearby();
+      });
+      $('#favAddSearch', b)?.addEventListener('click', async () => {
+        keepNames();
+        await commit();
+        formFavSearch();
+      });
+    },
+    onSubmit: async () => {
+      let changed = false;
+      for (const s of state.stations) {
+        const v = modalForm.elements['n_' + s.id]?.value?.trim();
+        if (v && v !== s.name) {
+          s.name = v.slice(0, 60);
+          changed = true;
+        }
+      }
+      if (changed) await commit('이름을 고쳤습니다.');
+    },
+  });
+}
+
+// 이름으로 찾기 (카카오 장소 검색, 주유소·충전소만)
+function formFavSearch() {
+  openModal({
+    title: '주유소 이름으로 찾기',
+    desc: '예: 천안 GS칼텍스, 불당 SK, 동네 이름 + 주유소',
+    body: `<div style="display:flex;gap:6px">${inputText('q', '', '주유소 이름이나 동네', 'style="flex:1" enterkeyhint="search" autocomplete="off" aria-label="검색어"')}<button type="button" class="btn" id="fsGo">찾기</button></div>
+      <div class="small muted" id="fsMsg" style="margin-top:6px"></div>
+      <div class="station-list tall" id="fsList"></div>`,
+    actions: '<button type="button" class="btn" id="fsBack">뒤로</button>',
+    onOpen: (b) => {
+      const f = modalForm.elements;
+      setTimeout(() => f.q.focus(), 50);
+      $('#fsBack', b).addEventListener('click', formFavManage);
+      const go = async () => {
+        const q = f.q.value.trim();
+        if (!q) return;
+        const msg = $('#fsMsg', b), list = $('#fsList', b);
+        msg.textContent = '찾는 중…';
+        list.innerHTML = '';
+        try {
+          const kakao = await loadKakao();
+          const rows = await new Promise((resolve, reject) => {
+            const ps = new kakao.maps.services.Places();
+            const timer = setTimeout(() => reject(new Error('timeout')), 12000);
+            ps.keywordSearch(
+              q,
+              (data, status) => {
+                clearTimeout(timer);
+                if (status === kakao.maps.services.Status.ERROR) return reject(new Error('search'));
+                resolve((data || []).map((d) => ({ name: d.place_name, lat: Number(d.y), lng: Number(d.x), addr: d.road_address_name || d.address_name })));
+              },
+              { category_group_code: 'OL7', size: 15 }
+            );
+          });
+          if (!b.isConnected) return;
+          if (!rows.length) return (msg.textContent = '찾지 못했습니다. 동네 이름을 함께 넣어 보세요.');
+          msg.textContent = '☆ 를 누르면 내 주유소에 등록됩니다.';
+          const draw = () => {
+            list.innerHTML = rows
+              .map((r, i) => {
+                const on = !!favOf(r);
+                return `<div class="st-row"><div class="st-main"><span>${esc(r.name)}</span><span class="muted small">${esc(r.addr || '')}</span></div><button type="button" class="st-star ${on ? 'on' : ''}" data-star="${i}" aria-pressed="${on}" aria-label="${esc(r.name)} 내 주유소 ${on ? '빼기' : '등록'}">${on ? '★' : '☆'}</button></div>`;
+              })
+              .join('');
+            list.querySelectorAll('[data-star]').forEach((btn) =>
+              btn.addEventListener('click', async () => {
+                await toggleFav(rows[Number(btn.dataset.star)]);
+                if (b.isConnected) draw();
+              })
+            );
+          };
+          draw();
+        } catch (err) {
+          console.warn('kakao search', err);
+          if (b.isConnected) msg.textContent = '검색하지 못했습니다. 인터넷 연결을 확인해 주세요.';
+        }
+      };
+      $('#fsGo', b).addEventListener('click', go);
+      f.q.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          go();
+        }
+      });
+    },
+  });
 }
 
 // 공개 지도(OpenStreetMap) Overpass 서버. 첫 서버가 15초 안에 답하지 않으면 예비 서버로 다시 묻습니다.
@@ -1885,6 +2375,7 @@ function formFuel(id) {
       <div class="field"><span>주유소 (선택)</span>
         <div style="display:flex;gap:6px">${inputText('station', fr?.station, 'GS칼텍스 천안점', 'style="flex:1" aria-label="주유소 이름" list="stationOpts" autocomplete="off"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
         <datalist id="stationOpts">${pastStations().map((s) => `<option value="${esc(s)}"></option>`).join('')}</datalist>
+        ${state.stations.length ? `<div class="chips fav-chips" aria-label="내 주유소">${favList().map((s) => `<button type="button" class="chip" data-fav="${esc(s.id)}">★ ${esc(s.name)}</button>`).join('')}</div>` : ''}
         <div class="small muted" id="nearMsg"></div>
         <div class="seg" id="nearSort" role="group" aria-label="정렬" hidden><button type="button" class="chip" data-sort="near">가까운 순</button><button type="button" class="chip" data-sort="price">싼 순</button></div>
         <div class="near-map" id="nearMap" hidden></div>
@@ -1973,6 +2464,13 @@ function formFuel(id) {
           upd();
         }
       };
+      // 내 주유소 단추: 이름과 오늘 가격(알면)을 바로 채움
+      b.querySelectorAll('[data-fav]').forEach((c) =>
+        c.addEventListener('click', () => {
+          const s = state.stations.find((x) => x.id === c.dataset.fav);
+          if (s) pick({ name: s.name, price: favPrice(s) || 0 });
+        })
+      );
       const sortBox = $('#nearSort', b);
       let nearRows = [], nearKakao = null, nearAt = null;
       const drawList = (rows) => {
@@ -2006,30 +2504,13 @@ function formFuel(id) {
       // 카카오맵 키가 있으면 지도와 카카오 장소 검색, 없거나 실패하면 공개 지도(OpenStreetMap) 목록. 오늘 가격은 오피넷(가능할 때)
       const showNearby = async (lat, lng) => {
         msg.textContent = '주변 주유소를 찾는 중…';
-        const pricesP = opinetPrices(lat, lng).catch((err) => (console.warn('opinet', err), null));
-        if (CFG.kakaoJsKey) {
-          try {
-            const kakao = await loadKakao();
-            // LPG 차는 충전소만, 그 밖의 차는 LPG 충전소를 뺌
-            const isLpg = (r) => /LPG|엘피지|가스충전|충전소/i.test(r.name);
-            const rows = (await kakaoStations(kakao, lat, lng)).filter((r) => (car()?.fuelType === 'LPG' ? isLpg(r) : !isLpg(r)));
-            if (!rows.length) return (msg.textContent = '2km 안에서 주유소를 찾지 못했습니다. 이름을 직접 입력해 주세요.');
-            attachPrices(rows, await pricesP);
-            nearKakao = kakao;
-            nearAt = [lat, lng];
-            mapBox.hidden = false;
-            finish(rows, '지도의 핀이나 아래 목록에서 고르세요');
-            return;
-          } catch (err) {
-            console.warn('kakao', err);
-          }
-        }
         try {
-          const rows = await nearbyStations(lat, lng);
-          if (!rows.length) return (msg.textContent = '2km 안에서 이름이 있는 주유소를 찾지 못했습니다.');
-          attachPrices(rows, await pricesP);
-          nearKakao = null;
-          finish(rows, '공개 지도(OpenStreetMap) 기준');
+          const res = await lookupNearby(lat, lng);
+          if (!res.rows.length) return (msg.textContent = res.empty + ' 이름을 직접 입력해 주세요.');
+          nearKakao = res.kakao;
+          nearAt = [lat, lng];
+          mapBox.hidden = !res.kakao;
+          finish(res.rows, res.label);
         } catch (_) {
           msg.textContent = '주유소 조회에 응답이 없습니다. 이름을 직접 입력해 주세요.';
         }
@@ -2239,6 +2720,7 @@ function trackChanges() {
 
 let syncStatus = 'off'; // off | ok | syncing | pending | offline | error | login
 let syncError = '';
+let stationSyncBlocked = false; // 서버가 '내 주유소' 기록을 받지 못함 → supabase-setup.sql 다시 실행 필요
 let syncing = false;
 let tabReloadLater = false;
 let syncAgain = false;
@@ -2354,9 +2836,25 @@ async function pushPending() {
           : { household_id: sync.householdId, id, kind: p.kind, data: { ...obj, _t: p.t || Date.now() }, deleted: false }
       );
     }
-    if (rows.length) {
-      const res = await rest('POST', '/entries?on_conflict=household_id,id&select=id,updated_at', rows, 'resolution=merge-duplicates,return=representation');
+    // 내 주유소는 따로 올립니다. 서버 설정(SQL)을 아직 새로 실행하지 않아 거절되더라도
+    // 다른 기록의 동기화는 멈추지 않도록 그 기록만 남겨 두고 다음에 다시 시도합니다.
+    const stRows = rows.filter((r) => r.kind === 'station');
+    const others = rows.filter((r) => r.kind !== 'station');
+    if (others.length) {
+      const res = await rest('POST', '/entries?on_conflict=household_id,id&select=id,updated_at', others, 'resolution=merge-duplicates,return=representation');
       for (const r of res || []) sync.ver[r.id] = r.updated_at;
+    }
+    if (stRows.length) {
+      try {
+        const res = await rest('POST', '/entries?on_conflict=household_id,id&select=id,updated_at', stRows, 'resolution=merge-duplicates,return=representation');
+        for (const r of res || []) sync.ver[r.id] = r.updated_at;
+        stationSyncBlocked = false;
+      } catch (e) {
+        if (!(e instanceof HttpError) || e.status === 401) throw e;
+        for (const r of stRows) delete sent[r.id];
+        if (!stationSyncBlocked) console.warn('station sync', e);
+        stationSyncBlocked = true;
+      }
     }
     // 올리는 사이에 다시 바뀐 기록은 남겨 두었다가 다음에 올립니다.
     for (const id of Object.keys(sent)) if (sync.pending[id] && sync.pending[id].v === sent[id]) delete sync.pending[id];
@@ -2899,6 +3397,13 @@ const actions = {
   'add-record': (id) => formRecord(id),
   'add-fuel': () => formFuel(),
   localpay: formLocalPay,
+  'fav-near': () => formNearby(),
+  'fav-manage': () => formFavManage(),
+  'fav-refresh': () => loadFavPrices(true),
+  'fav-open': (id) => {
+    const s = state.stations.find((x) => x.id === id);
+    if (s) stationSheet(s);
+  },
   stats: () => viewStats(),
   calendar: () => exportCalendar(),
   export: exportBackup,

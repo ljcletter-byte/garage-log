@@ -25,7 +25,7 @@ create table if not exists public.members (
 create table if not exists public.entries (
   household_id uuid not null references public.households(id) on delete cascade,
   id text not null,
-  kind text not null check (kind in ('vehicle', 'reading', 'item', 'record', 'fuel', 'trip')),
+  kind text not null check (kind in ('vehicle', 'reading', 'item', 'record', 'fuel', 'trip', 'station')),
   data jsonb,
   deleted boolean not null default false,
   updated_by uuid default auth.uid(),
@@ -33,6 +33,10 @@ create table if not exists public.entries (
   primary key (household_id, id)
 );
 create index if not exists entries_sync_idx on public.entries (household_id, updated_at);
+-- 이미 만든 표에도 새 기록 종류(station = 내 주유소)를 허용
+alter table public.entries drop constraint if exists entries_kind_check;
+alter table public.entries add constraint entries_kind_check
+  check (kind in ('vehicle', 'reading', 'item', 'record', 'fuel', 'trip', 'station'));
 
 -- 저장할 때마다 서버 시각과 저장한 사람을 기록 (동기화 기준)
 create or replace function public.touch_entry() returns trigger

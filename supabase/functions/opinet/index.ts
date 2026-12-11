@@ -1,4 +1,6 @@
-// 차계부: 주변 주유소 오늘 가격 (오피넷 유가정보 API 중계)
+// 차계부: 주변 주유소 오늘 가격 + 내 주유소 오늘 가격 (오피넷 유가정보 API 중계)
+//  - { lat, lng, fuel, radius } → 주변 주유소 (aroundAll)
+//  - { ids: [오피넷 주유소 번호...] } → 그 주유소들의 연료별 오늘 가격 (detailById)
 // Supabase 대시보드 → Edge Functions → 새 함수 이름 "opinet" → 이 파일 내용을 붙여 넣고 Deploy.
 // 오피넷 인증키는 Edge Functions → Secrets 에 OPINET_KEY 로 넣습니다(앱 파일에는 넣지 않음).
 // 로그인 확인은 함수 안에서 합니다. 함수 설정의 "Verify JWT / Enforce JWT verification"은 꺼 주세요.
@@ -44,11 +46,40 @@ Deno.serve(async (req) => {
     return json({ error: 'auth check failed' }, 503);
   }
 
-  let body: { lat?: number; lng?: number; fuel?: string; radius?: number };
+  let body: { lat?: number; lng?: number; fuel?: string; radius?: number; ids?: string[] };
   try {
     body = await req.json();
   } catch {
     return json({ error: 'bad json' }, 400);
+  }
+
+  // 내 주유소: 오피넷 주유소 번호로 오늘 가격 조회 (최대 12곳)
+  if (Array.isArray(body.ids)) {
+    const ids = [...new Set(body.ids.map(String).filter((s) => /^[A-Za-z0-9]{4,20}$/.test(s)))].slice(0, 12);
+    const one = async (id: string) => {
+      try {
+        const r = await fetch(`https://www.opinet.co.kr/api/detailById.do?certkey=${encodeURIComponent(key)}&out=json&id=${id}`, {
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!r.ok) return null;
+        const o = (await r.json())?.RESULT?.OIL?.[0];
+        if (!o) return null;
+        const prices: Record<string, number> = {};
+        for (const p of o.OIL_PRICE ?? []) if (Number(p.PRICE) > 0) prices[String(p.PRODCD)] = Number(p.PRICE);
+        const [slng, slat] = proj4(KATEC, WGS84, [Number(o.GIS_X_COOR), Number(o.GIS_Y_COOR)]);
+        const t = (o.OIL_PRICE ?? [])[0];
+        return {
+          id, name: String(o.OS_NM), brand: BRANDS[o.POLL_DIV_CO] ?? String(o.POLL_DIV_CO ?? ''),
+          addr: String(o.NEW_ADR || o.VAN_ADR || ''), lat: Number(slat.toFixed(6)), lng: Number(slng.toFixed(6)),
+          prices, // { B027: 휘발유, D047: 경유, B034: 고급휘발유, K015: LPG }
+          at: t ? `${t.TRADE_DT ?? ''} ${t.TRADE_TM ?? ''}`.trim() : '',
+        };
+      } catch {
+        return null;
+      }
+    };
+    const out = (await Promise.all(ids.map(one))).filter(Boolean);
+    return json({ stations: out });
   }
   const lat = Number(body.lat), lng = Number(body.lng);
   // 대한민국 범위 밖 좌표는 거절
