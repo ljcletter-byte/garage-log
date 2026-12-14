@@ -361,3 +361,7 @@ input::placeholder { color: var(--muted); opacity: .55; }
 .map-pin:focus-visible { outline: 3px solid var(--accent); }
 .station-list .price { color: var(--accent); font-weight: 700; }
 #nearSort { margin: 4px 0; }
+.me-dot.at { background: var(--accent); box-shadow: 0 0 0 2px rgba(0,0,0,.25); }
+.place-q { display: flex; gap: 6px; margin: 6px 0 2px; }
+.place-q input { flex: 1; min-width: 0; }
+#nearWide, #nbWide { margin-top: 6px; }
