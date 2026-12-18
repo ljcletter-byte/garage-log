@@ -1761,10 +1761,10 @@ function drawKakaoMap(kakao, box, lat, lng, rows, onPick, here = true) {
   const me = new kakao.maps.LatLng(lat, lng);
   const map = new kakao.maps.Map(box, { center: me, level: 5 });
   map.setZoomable(true);
-  new kakao.maps.CustomOverlay({ position: me, content: here ? '<div class="me-dot" title="내 위치"></div>' : '<div class="me-dot at" title="찾은 곳"></div>', zIndex: here ? 3 : 1 }).setMap(map);
+  new kakao.maps.CustomOverlay({ position: me, content: here ? '<div class="me-dot" title="내 위치"></div>' : '<div class="me-dot at" title="찾은 곳"></div>', zIndex: here ? 101 : 1 }).setMap(map);
   const bounds = new kakao.maps.LatLngBounds();
   bounds.extend(me);
-  rows.slice(0, 15).forEach((r, i) => {
+  rows.slice(0, 80).forEach((r, i) => {
     const pos = new kakao.maps.LatLng(r.lat, r.lng);
     if (i < 8) bounds.extend(pos); // 가까운 곳 위주로 화면에 담기
     const el = document.createElement('button');
@@ -1773,7 +1773,7 @@ function drawKakaoMap(kakao, box, lat, lng, rows, onPick, here = true) {
     el.textContent = r.name.replace(/주유소$/, '').slice(0, 10) + (r.price ? ` ${fmtKm(r.price)}` : '');
     el.title = `${r.name} · ${fmt1(r.km)} km${r.addr ? ' · ' + r.addr : ''}`;
     el.addEventListener('click', () => onPick(r));
-    new kakao.maps.CustomOverlay({ position: pos, content: el, yAnchor: 1, zIndex: 2 }).setMap(map);
+    new kakao.maps.CustomOverlay({ position: pos, content: el, yAnchor: 1, zIndex: 100 - i }).setMap(map);
   });
   // 대화상자 안에서 처음 보일 때 크기를 다시 계산
   requestAnimationFrame(() => {
@@ -1893,6 +1893,39 @@ async function lookupNearby(lat, lng, radius = NEAR_RADIUS) {
   }
   return { rows, kakao, radius, label };
 }
+// 주유소 이름으로 오피넷 목록에서 찾기. 오피넷에는 상호 검색이 없어서
+// 검색어의 지역(예: '천안 진우11'의 '천안'), 현재 위치, 내 주유소 둘레 5km 목록에서 이름을 맞춰 봅니다.
+async function opinetByName(q) {
+  if (!configOk() || !session) return [];
+  const bare = (x) => normName(x).replace(/주유소|충전소/g, '');
+  const words = q.trim().split(/\s+/);
+  const terms = [bare(q), ...(words.length > 1 ? [bare(words.slice(1).join(''))] : [])].filter((t) => t.length >= 2);
+  if (!terms.length) return [];
+  const limit = (p, ms) => Promise.race([p, new Promise((res) => setTimeout(res, ms, null))]).catch(() => null);
+  const place = async () => {
+    if (words.length < 2 || !CFG.kakaoJsKey) return null;
+    const kakao = await loadKakao();
+    return new Promise((res) =>
+      new kakao.maps.services.Geocoder().addressSearch(words[0], (d, st) => res(st === kakao.maps.services.Status.OK && d.length ? [Number(d[0].y), Number(d[0].x)] : null))
+    );
+  };
+  const [pl, me] = await Promise.all([limit(place(), 6000), limit(hereNow(), 8000)]);
+  const centers = [];
+  for (const c of [pl, me, ...favList().map((f) => [f.lat, f.lng])]) {
+    if (!c || centers.length >= 3) continue;
+    const p = { lat: c[0], lng: c[1] };
+    if (!centers.some((x) => haversineKm(x, p) < 2)) centers.push(p);
+  }
+  const lists = await Promise.all(centers.map((c) => opinetPrices(c.lat, c.lng, WIDE_RADIUS).catch(() => null)));
+  const hits = new Map();
+  for (const o of lists.flat()) {
+    if (!o || hits.has(o.id)) continue;
+    const n = bare(o.name);
+    const rank = terms.some((t) => n === t) ? 0 : terms.some((t) => n.includes(t)) ? 1 : -1;
+    if (rank >= 0) hits.set(o.id, { id: o.id, name: o.name, lat: o.lat, lng: o.lng, price: o.price, opId: o.id, brand: o.brand, rank });
+  }
+  return [...hits.values()].sort((a, b) => a.rank - b.rank);
+}
 // 지역·주소·장소 이름 → 좌표 (카카오 주소 검색, 안 되면 장소 검색)
 async function findPlace(q) {
   if (!CFG.kakaoJsKey) throw new Error('지역 검색은 카카오맵 키가 있어야 쓸 수 있습니다.');
@@ -1901,9 +1934,19 @@ async function findPlace(q) {
   const ask = (fn) => new Promise((res) => fn((d, st) => res(st === S.OK && d.length ? d[0] : null)));
   const ad = await ask((cb) => new kakao.maps.services.Geocoder().addressSearch(q, cb));
   if (ad) return { lat: Number(ad.y), lng: Number(ad.x), name: ad.address_name };
+  // 주유소 이름이면 오피넷 목록을 먼저 봄 (카카오 지도에 없는 주유소도 있고, 비슷한 이름의 먼 곳이 나오기도 해서)
+  const asStation = async () => {
+    const o = (await opinetByName(q))[0];
+    return o ? { lat: o.lat, lng: o.lng, name: o.name } : null;
+  };
+  const stationLike = /주유소|충전소/.test(q);
+  const op = stationLike ? await asStation() : null;
+  if (op) return op;
   const pl = await ask((cb) => new kakao.maps.services.Places().keywordSearch(q, cb));
   if (pl) return { lat: Number(pl.y), lng: Number(pl.x), name: pl.place_name };
-  throw new Error(`'${q}'을(를) 찾지 못했습니다. 동네 이름(예: 천안 쌍용동)이나 도로명 주소로 다시 찾아 보세요.`);
+  const op2 = stationLike ? null : await asStation();
+  if (op2) return op2;
+  throw new Error(`'${q}'을(를) 찾지 못했습니다. 동네 이름(예: 천안 쌍용동)이나 도로명 주소로 다시 찾아 보세요.${session ? '' : ' 가족 공유에 로그인하면 오피넷 주유소 이름으로도 찾습니다.'}`);
 }
 // 검색칸에서 Enter를 눌러도 양식이 저장되지 않게 하고 검색만 실행
 function bindPlaceSearch(input, btn, run) {
@@ -2122,7 +2165,7 @@ function stationSheet(s, back) {
   const order = last ? [last, ...Object.keys(NAV_APPS).filter((k) => k !== last)] : Object.keys(NAV_APPS);
   openModal({
     title: s.name,
-    desc: [s.addr, s.brand].filter(Boolean).join(' · '),
+    desc: [s.addr || d?.addr, s.brand, d?.name && normName(d.name) !== normName(s.name) ? `오피넷 이름: ${d.name}` : ''].filter(Boolean).join(' · '),
     body: `${p ? `<div class="fav-price"><span class="muted small">${esc(fuel)} 오늘</span> <b class="num">${fmtKm(p)}원</b>${others ? `<div class="small muted">${esc(others)}</div>` : ''}</div>` : ''}
       <div class="small muted" style="margin:8px 0 6px">어느 앱으로 길안내를 받을까요?</div>
       <div class="nav-apps">${order
@@ -2148,7 +2191,7 @@ function formNearby() {
   openModal({
     title: '주변 주유소',
     desc: '오늘 가격을 보고, 주유소를 누르면 길안내를 받거나 내 주유소에 등록할 수 있습니다.',
-    body: `<div class="place-q"><input type="search" id="nbQ" placeholder="다른 곳에서 찾기: 동네·주소·장소" aria-label="지역이나 주소로 주유소 찾기" enterkeyhint="search" autocomplete="off"><button type="button" class="btn small" id="nbQBtn">찾기</button><button type="button" class="btn small" id="nbHere">내 위치</button></div>
+    body: `<div class="place-q"><input type="search" id="nbQ" placeholder="동네·주소·주유소 이름" aria-label="지역이나 주소로 주유소 찾기" enterkeyhint="search" autocomplete="off"><button type="button" class="btn small" id="nbQBtn">찾기</button><button type="button" class="btn small" id="nbHere">내 위치</button></div>
       <div class="small muted" id="nbMsg">현재 위치를 찾는 중…</div>
       <div class="seg" id="nbSort" role="group" aria-label="정렬" hidden><button type="button" class="chip" data-sort="near">가까운 순</button><button type="button" class="chip" data-sort="price">싼 순</button></div>
       <div class="near-map" id="nbMap" hidden></div>
@@ -2320,7 +2363,7 @@ function formFavSearch() {
     onOpen: (b) => {
       const f = modalForm.elements;
       setTimeout(() => f.q.focus(), 50);
-      $('#fsBack', b).addEventListener('click', formFavManage);
+      $('#fsBack').addEventListener('click', formFavManage); // 아래 단추줄에 있어 본문(b) 밖
       const go = async () => {
         const q = f.q.value.trim();
         if (!q) return;
@@ -2328,8 +2371,9 @@ function formFavSearch() {
         msg.textContent = '찾는 중…';
         list.innerHTML = '';
         try {
+          const opsP = opinetByName(q).catch(() => []);
           const kakao = await loadKakao();
-          const rows = await new Promise((resolve, reject) => {
+          const found = await new Promise((resolve, reject) => {
             const ps = new kakao.maps.services.Places();
             const timer = setTimeout(() => reject(new Error('timeout')), 12000);
             ps.keywordSearch(
@@ -2342,14 +2386,18 @@ function formFavSearch() {
               { category_group_code: 'OL7', size: 15 }
             );
           });
+          const ops = await opsP;
           if (!b.isConnected) return;
+          attachPrices(found, ops);
+          const have = new Set(found.map((r) => r.opId).filter(Boolean));
+          const rows = [...ops.filter((o) => !have.has(o.opId)), ...found];
           if (!rows.length) return (msg.textContent = '찾지 못했습니다. 동네 이름을 함께 넣어 보세요.');
           msg.textContent = '☆ 를 누르면 내 주유소에 등록됩니다.';
           const draw = () => {
             list.innerHTML = rows
               .map((r, i) => {
                 const on = !!favOf(r);
-                return `<div class="st-row"><div class="st-main"><span>${esc(r.name)}</span><span class="muted small">${esc(r.addr || '')}</span></div><button type="button" class="st-star ${on ? 'on' : ''}" data-star="${i}" aria-pressed="${on}" aria-label="${esc(r.name)} 내 주유소 ${on ? '빼기' : '등록'}">${on ? '★' : '☆'}</button></div>`;
+                return `<div class="st-row"><div class="st-main"><span>${esc(r.name)}</span><span class="muted small">${esc(r.addr || [r.brand, '오피넷'].filter(Boolean).join(' · '))}</span></div><button type="button" class="st-star ${on ? 'on' : ''}" data-star="${i}" aria-pressed="${on}" aria-label="${esc(r.name)} 내 주유소 ${on ? '빼기' : '등록'}">${on ? '★' : '☆'}</button></div>`;
               })
               .join('');
             list.querySelectorAll('[data-star]').forEach((btn) =>
@@ -2449,7 +2497,7 @@ function formFuel(id) {
         <div style="display:flex;gap:6px">${inputText('station', fr?.station, 'GS칼텍스 천안점', 'style="flex:1" aria-label="주유소 이름" list="stationOpts" autocomplete="off"')}<button type="button" class="btn small" id="nearBtn">주변 찾기</button></div>
         <datalist id="stationOpts">${pastStations().map((s) => `<option value="${esc(s)}"></option>`).join('')}</datalist>
         ${state.stations.length ? `<div class="chips fav-chips" aria-label="내 주유소">${favList().map((s) => `<button type="button" class="chip" data-fav="${esc(s.id)}">★ ${esc(s.name)}</button>`).join('')}</div>` : ''}
-        <div class="place-q"><input type="search" id="nearQ" placeholder="다른 곳에서 찾기: 동네·주소·장소" aria-label="지역이나 주소로 주유소 찾기" enterkeyhint="search" autocomplete="off"><button type="button" class="btn small" id="nearQBtn">찾기</button></div>
+        <div class="place-q"><input type="search" id="nearQ" placeholder="동네·주소·주유소 이름" aria-label="지역이나 주소로 주유소 찾기" enterkeyhint="search" autocomplete="off"><button type="button" class="btn small" id="nearQBtn">찾기</button></div>
         <div class="small muted" id="nearMsg"></div>
         <div class="seg" id="nearSort" role="group" aria-label="정렬" hidden><button type="button" class="chip" data-sort="near">가까운 순</button><button type="button" class="chip" data-sort="price">싼 순</button></div>
         <div class="near-map" id="nearMap" hidden></div>
