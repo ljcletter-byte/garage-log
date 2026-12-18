@@ -468,6 +468,35 @@ const STATE_LABEL = { overdue: '기한 지남', soon: '곧 할 때', ok: '정상
 const TABS = ['home', 'maintenance', 'mileage', 'fuel', 'trips'];
 let tab = 'home';
 
+/* ───────────── 배경색 (이 휴대폰에만 저장) ───────────── */
+// [이름, 밝은 배경, 밝은 강조, 어두운 배경, 어두운 강조]. 나머지 색은 style.css의 [data-bg]
+const BGS = {
+  rose: ['로즈', '#faf8f8', '#a8445f', '#1b1718', '#e0849c'],
+  sky: ['하늘', '#eaf2fa', '#1f659c', '#111a22', '#7fbdec'],
+  forest: ['숲', '#ebf4ec', '#2c6e45', '#121b15', '#83cc9c'],
+  sand: ['모래', '#f7f0e2', '#865812', '#1d1910', '#e0b264'],
+  lavender: ['라벤더', '#f1eef9', '#6a4ba8', '#18151f', '#b9a0ec'],
+  gray: ['회색', '#f0f1f2', '#47535f', '#131415', '#b3c0cc'],
+};
+function currentBg() {
+  const k = document.documentElement.dataset.bg;
+  return Object.hasOwn(BGS, k || '') ? k : 'rose';
+}
+function setBg(k, save = true) {
+  if (!Object.hasOwn(BGS, k)) k = 'rose';
+  document.documentElement.dataset.bg = k;
+  const metas = document.querySelectorAll('meta[name="theme-color"]');
+  if (metas[0]) metas[0].content = BGS[k][1];
+  if (metas[1]) metas[1].content = BGS[k][3];
+  if (!save) return;
+  try {
+    localStorage.setItem('garage-bg', k);
+  } catch (_) {
+    toast('이 브라우저에서는 배경색이 저장되지 않아, 앱을 다시 열면 원래 색으로 돌아갑니다.');
+  }
+}
+setBg(currentBg(), false);
+
 function toast(msg) {
   const el = $('#toast');
   el.textContent = msg;
@@ -1020,6 +1049,63 @@ function viewMileage() {
 }
 
 /* ───────────── 화면: 주유 ───────────── */
+// 주유 내역: 연도를 고르고 월별로 접고 펼침. 직접 누르지 않았으면 그해의 가장 최근 달만 펼칩니다.
+let fuelUi = { car: null, year: null, open: new Map() };
+function fuelMonths(rows) {
+  const id = car()?.id;
+  if (fuelUi.car !== id) fuelUi = { car: id, year: null, open: new Map() };
+  const years = [...new Set(rows.map((f) => f.date.slice(0, 4)))].sort().reverse();
+  const year = years.includes(fuelUi.year) ? fuelUi.year : years[0];
+  const months = new Map();
+  for (const f of rows) {
+    if (f.date.slice(0, 4) !== year) continue;
+    const k = f.date.slice(0, 7);
+    if (!months.has(k)) months.set(k, []);
+    months.get(k).push(f);
+  }
+  const keys = [...months.keys()].sort().reverse();
+  const list = keys.map((k) => ({ k, rows: months.get(k), open: fuelUi.open.has(k) ? fuelUi.open.get(k) : k === keys[0] }));
+  return { years, year, list };
+}
+function fuelRow(f, fs) {
+  const e = fs.eco.get(f.id);
+  return `<li><div class="grow click-row" role="button" tabindex="0" data-action="edit-fuel" data-id="${esc(f.id)}" aria-label="${fmtD(f.date)} 주유 기록 고치기">
+      <div class="title num">${fmt1(f.liters)} L${f.pricePerLiter ? ` · ${fmtKm(f.pricePerLiter)}원/L` : ''} ${f.fullTank ? '<span class="badge none">가득</span>' : ''} ${
+        f.localPay ? '<span class="badge accent">지역화폐</span>' : ''
+      }</div>
+      <div class="meta num">${fmtD(f.date)} · ${fmtKm(f.odometer)} km${f.station ? ` · ${esc(f.station)}` : ''}${f.note ? ` · ${esc(f.note)}` : ''}${byTag(f)}</div>
+    </div>
+    <div class="right num"><div>${fuelCost(f) ? fmtWon(fuelCost(f)) : ''}</div><div class="small muted">${e ? `${fmt1(e)} km/L` : ''}</div></div>
+    </li>`;
+}
+function fuelHistory(rows, fs) {
+  if (!rows.length)
+    return `<div class="panel-head"><div><h2>주유 내역</h2><div class="sub">0건</div></div></div>${empty('아직 주유 기록이 없습니다', '가득 주유를 두 번 기록하면 실제 연비가 나옵니다.', '<button class="btn primary" data-action="add-fuel">첫 주유 기록</button>')}`;
+  const { years, year, list } = fuelMonths(rows);
+  const cost = (l) => l.reduce((t, f) => t + (fuelCost(f) || 0), 0);
+  const inYear = list.flatMap((m) => m.rows);
+  const all = list.every((m) => m.open);
+  return `<div class="panel-head"><div><h2>주유 내역${years.length > 1 ? ` <span class="muted small">전체 ${rows.length}건</span>` : ''}</h2><div class="sub num">${year}년 ${inYear.length}건${cost(inYear) ? ` · ${fmtWon(cost(inYear))}` : ''}</div></div>
+      <button type="button" class="btn small nowrap" data-action="fuel-all" data-id="${all ? 'close' : 'open'}">${all ? '모두 접기' : '모두 펼치기'}</button></div>
+    <div class="chips fuel-years" role="group" aria-label="연도">${years
+      .map((y) => `<button type="button" class="chip ${y === year ? 'on' : ''}" data-action="fuel-year" data-id="${y}" aria-pressed="${y === year}">${y}년</button>`)
+      .join('')}</div>
+    ${list
+      .map(
+        (m) => `<div class="fuel-month"><button type="button" class="month-head" data-action="fuel-month" data-id="${m.k}" aria-expanded="${m.open}">
+          <span class="chev" aria-hidden="true"></span><span class="grow"><b>${Number(m.k.slice(5))}월</b> <span class="muted small num">${m.rows.length}건 · ${fmt1(m.rows.reduce((t, f) => t + (f.liters || 0), 0))} L</span></span>
+          <b class="num">${cost(m.rows) ? fmtWon(cost(m.rows)) : ''}</b></button>${m.open ? `<ul class="list">${m.rows.map((f) => fuelRow(f, fs)).join('')}</ul>` : ''}</div>`
+      )
+      .join('')}`;
+}
+// 내역 부분만 다시 그려 화면 위치와 초점을 유지
+function paintFuelHistory(action, id) {
+  const box = $('#fuelHist');
+  if (!box) return;
+  box.innerHTML = fuelHistory(ofCar('fuel').sort((a, b) => byDateKm(b, a)), fuelStats());
+  (box.querySelector(`[data-action="${action}"][data-id="${id}"]`) || box.querySelector(`[data-action="${action}"]`))?.focus({ preventScroll: true });
+}
+
 function viewFuel() {
   const fs = fuelStats();
   const rows = ofCar('fuel').sort((a, b) => byDateKm(b, a));
@@ -1038,24 +1124,7 @@ function viewFuel() {
     </div>
     ${favPanel()}
     <section class="panel">
-      <div class="panel-head"><div><h2>주유 내역</h2><div class="sub">${rows.length}건</div></div></div>
-      ${
-        rows.length
-          ? `<ul class="list">${rows
-              .map((f) => {
-                const e = fs.eco.get(f.id);
-                return `<li><div class="grow click-row" role="button" tabindex="0" data-action="edit-fuel" data-id="${esc(f.id)}" aria-label="${fmtD(f.date)} 주유 기록 고치기">
-                  <div class="title num">${fmt1(f.liters)} L${f.pricePerLiter ? ` · ${fmtKm(f.pricePerLiter)}원/L` : ''} ${f.fullTank ? '<span class="badge none">가득</span>' : ''} ${
-                  f.localPay ? '<span class="badge accent">지역화폐</span>' : ''
-                }</div>
-                  <div class="meta num">${fmtD(f.date)} · ${fmtKm(f.odometer)} km${f.station ? ` · ${esc(f.station)}` : ''}${f.note ? ` · ${esc(f.note)}` : ''}${byTag(f)}</div>
-                </div>
-                <div class="right num"><div>${fuelCost(f) ? fmtWon(fuelCost(f)) : ''}</div><div class="small muted">${e ? `${fmt1(e)} km/L` : ''}</div></div>
-                </li>`;
-              })
-              .join('')}</ul>`
-          : empty('아직 주유 기록이 없습니다', '가득 주유를 두 번 기록하면 실제 연비가 나옵니다.', '<button class="btn primary" data-action="add-fuel">첫 주유 기록</button>')
-      }
+      <div id="fuelHist">${fuelHistory(rows, fs)}</div>
       <p class="small muted" style="margin:10px 0 0">연비는 직전 가득 주유부터 이번 가득 주유까지 달린 거리를, 그 사이 넣은 기름 전체(부분 주유 포함)로 나눠 계산합니다.</p>
     </section>
   </div>`;
@@ -2701,6 +2770,10 @@ function formFuel(id) {
         note: fd.get('note').trim() || null,
       };
       if (!fr) state.prefs.fuelMode = mode; // 다음에도 같은 방식으로
+      // 방금 저장한 기록이 보이도록 그 연·월을 펼침
+      if (fuelUi.car !== carId()) fuelUi = { car: carId(), year: null, open: new Map() };
+      fuelUi.year = date.slice(0, 4);
+      fuelUi.open.set(date.slice(0, 7), true);
       if (fr) {
         Object.assign(fr, data);
         await commit('주유 기록을 고쳤습니다.');
@@ -3377,6 +3450,11 @@ function formSettings() {
         <div><button type="button" class="btn small primary" data-action="share">${shared ? '공유 상태 보기' : '가족 공유 켜기'}</button></div></section>
       ${v ? `<section class="stack" style="gap:8px"><b>차</b>
         <div class="btn-row"><button type="button" class="btn small" data-action="edit-car" data-id="${esc(v.id)}">${esc(v.nickname)} 정보·알림 기준</button><button type="button" class="btn small" data-action="add-car">차 추가</button></div></section>` : ''}
+      <section class="stack" style="gap:8px"><b>배경색</b>
+        <small class="muted">이 휴대폰에만 적용됩니다. 밝은 화면과 어두운 화면은 휴대폰 설정을 따릅니다.</small>
+        <div class="bg-picks" role="group" aria-label="배경색">${Object.entries(BGS)
+          .map(([k, c]) => `<button type="button" class="chip ${k === currentBg() ? 'on' : ''}" data-action="bg" data-id="${k}" aria-pressed="${k === currentBg()}"><span class="bg-dot" style="--l1:${c[1]};--l2:${c[2]};--d1:${c[3]};--d2:${c[4]}"></span>${c[0]}</button>`)
+          .join('')}</div></section>
       <section class="stack" style="gap:8px"><b>백업</b>
         <small class="muted">${shared ? '가족 공유 중에는 기록이 클라우드에도 보관됩니다. 따로 보관하고 싶으면 파일로 저장하세요.' : '기록은 이 기기의 브라우저 안에만 있습니다. 폰을 바꾸거나 브라우저 데이터를 지우면 사라지니, 백업 파일을 가끔 저장해 두세요.'} ${
           lb ? `마지막 백업 ${fmtD(lb)}.` : ''
@@ -3536,6 +3614,26 @@ const actions = {
   'edit-reading': (id) => formReading(id),
   'edit-record': (id) => formRecord(null, id),
   'edit-fuel': (id) => formFuel(id),
+  'fuel-year': (y) => {
+    fuelUi.year = y;
+    paintFuelHistory('fuel-year', y);
+  },
+  'fuel-month': (k) => {
+    const m = fuelMonths(ofCar('fuel')).list.find((x) => x.k === k);
+    fuelUi.open.set(k, !m?.open);
+    paintFuelHistory('fuel-month', k);
+  },
+  'fuel-all': (how) => {
+    for (const m of fuelMonths(ofCar('fuel')).list) fuelUi.open.set(m.k, how === 'open');
+    paintFuelHistory('fuel-all', '');
+  },
+  bg: (k) => {
+    setBg(k);
+    document.querySelectorAll('[data-action="bg"]').forEach((c) => {
+      c.classList.toggle('on', c.dataset.id === k);
+      c.setAttribute('aria-pressed', c.dataset.id === k);
+    });
+  },
   'add-record': (id) => formRecord(id),
   'add-fuel': () => formFuel(),
   localpay: formLocalPay,
